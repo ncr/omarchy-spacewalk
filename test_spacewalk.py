@@ -802,7 +802,7 @@ class ControlTestCase(StateDirTestCase, unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         if self.bridge.start_task:
             self.bridge.start_task.cancel()
-        self.bridge.cancel_ease_task()
+        self.bridge.cancel_ease_task(hard=True)
         await settle()   # the targets file lands before the directory goes
 
     def reading(self, kmh):
@@ -1033,8 +1033,48 @@ class EaseTests(ControlTestCase):
         await self.bridge.handle_line("pause")
         await asyncio.sleep(1.6)
         speeds = self.speeds_sent()
+        # The lost step goes out once more, then the ramp carries on by 0.1.
         self.assertEqual([round(a - b, 1) for a, b in zip(speeds, speeds[1:])],
-                         [0.1] * (len(speeds) - 1))
+                         [0.0] + [0.1] * (len(speeds) - 2))
+
+    async def test_a_lost_set_speed_on_resume_is_sent_again(self):
+        answer = self.client.write_gatt_char
+        dropped = []
+
+        async def drop_first_resume(uuid, data, response=True):
+            if bytes(data) == bytes([bridge.OP_SET_SPEED, 0xfa, 0x00]) and not dropped:
+                dropped.append(data)
+                self.client.writes.append(bytes(data))
+                return  # no reply
+            await answer(uuid, data, response)
+        self.client.write_gatt_char = drop_first_resume
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        await self.bridge.handle_line("start")
+        self.assertEqual(self.speeds_sent()[-2:], [2.5, 2.5])
+        self.assertFalse([e for e in self.events if e["t"] == "error"])
+
+    async def test_a_step_on_its_way_finishes_before_the_resume(self):
+        self.fast_ramp()
+        self.reading(2.5)
+        answer = self.client.write_gatt_char
+        order = []
+
+        async def slow(uuid, data, response=True):
+            order.append(("start", bytes(data)))
+            await asyncio.sleep(0.05)
+            await answer(uuid, data, response)
+            order.append(("end", bytes(data)))
+        self.client.write_gatt_char = slow
+        await self.bridge.handle_line("pause")
+        await asyncio.sleep(0.06)           # a ramp step is on its way
+        await self.bridge.handle_line("start")
+        await asyncio.sleep(0.3)
+        starts = [d for kind, d in order if kind == "start"]
+        ends = [d for kind, d in order if kind == "end"]
+        self.assertEqual(starts, ends)       # nothing was cut off mid-write
+        self.assertEqual(self.speeds_sent()[-1], 2.5)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
 
     async def test_ramp_steps_without_reply_stay_out_of_the_panel(self):
         self.fast_ramp()
@@ -1046,7 +1086,7 @@ class EaseTests(ControlTestCase):
         self.bridge.has_control = True
         self.bridge.begin_ease("auto")
         await asyncio.sleep(0.1)
-        self.bridge.cancel_ease_task()
+        self.bridge.cancel_ease_task(hard=True)
         self.assertFalse([e for e in self.events if e["t"] == "error"])
 
 

@@ -1753,17 +1753,25 @@ class Bridge:
     # The treadmill confirms a start as late as 7 s in (seen in the log), so
     # a shorter timeout turned a successful command into an error.
     async def send_command(self, opcode: int, payload: bytes = b"", timeout: float = 10.0,
-                           quiet: bool = False) -> bool:
+                           quiet: bool = False, retries: int = 0) -> bool:
         """`quiet` keeps a failure out of the panel: a ramp step that gets no
-        reply is followed by the next one anyway."""
+        reply is followed by the next one anyway. `retries` sends a command
+        again when it fails: the treadmill answers within 300 ms (median 180
+        ms over 70 commands on 2026-12-09), but now and then drops one without
+        a word, and the belt then ignored it too — a resume crawled on at
+        2.1 km/h for 4 s at 10:06:19. Only for commands safe to repeat."""
         async with self.command_lock:
-            began = time.monotonic()
-            ok = await self.send_command_now(opcode, payload, timeout,
-                                             error if not quiet else log_failure)
-            # How long the treadmill takes to answer, to tune the ramps by.
-            emit({"t": "cmd", "op": f"0x{opcode:02x}", "arg": payload.hex(),
-                  "ok": ok, "ms": round((time.monotonic() - began) * 1000)})
-            return ok
+            for attempt in range(retries + 1):
+                last = attempt == retries
+                began = time.monotonic()
+                ok = await self.send_command_now(
+                    opcode, payload, timeout, error if last and not quiet else log_failure)
+                # How long the treadmill takes to answer, to tune the ramps by.
+                emit({"t": "cmd", "op": f"0x{opcode:02x}", "arg": payload.hex(),
+                      "ok": ok, "ms": round((time.monotonic() - began) * 1000)})
+                if ok or not (self.client and self.client.is_connected):
+                    return ok
+            return False
 
     async def send_command_now(self, opcode: int, payload: bytes, timeout: float, error) -> bool:
         if not self.client or not self.client.is_connected:
@@ -1955,10 +1963,18 @@ class Bridge:
                    else f"easing the belt down to {'pause' if mode == 'pause' else 'stop'}")
         self.ease_task = asyncio.create_task(self.ease_down(mode))
 
-    def cancel_ease_task(self):
-        if self.ease_task and not self.ease_task.done():
+    def cancel_ease_task(self, hard: bool = False):
+        """Lets go of the ramp. It stops before its next command, but one
+        already on its way is left to finish: cut off mid-write, it left the
+        treadmill busy, and the set speed sent right after was dropped.
+        `hard` cancels at once, for a link that is gone anyway."""
+        if hard and self.ease_task and not self.ease_task.done():
             self.ease_task.cancel()
         self.ease_task = None
+
+    def ramp_is_on(self) -> bool:
+        """Inside a ramp's task: whether it is still the one that counts."""
+        return asyncio.current_task() is self.ease_task
 
     def end_ease(self):
         """The treadmill reported a halt or a start: no ramp of ours is left."""
@@ -1998,11 +2014,15 @@ class Bridge:
                 # solved for the moment it reaches this step's speed.
                 at = began + seconds / math.pi * math.acos(1 - 2 * step / count)
                 await asyncio.sleep(max(0.0, at - time.monotonic()))
+                if not self.ramp_is_on():
+                    return
                 if not (self.client and self.client.is_connected and self.running_belt):
                     break
                 want = max(EASE_FLOOR, round(top - 0.1 * step, 1))
                 await self.send_command(OP_SET_SPEED, round(want * 100).to_bytes(2, "little"),
-                                        timeout=1.0, quiet=True)
+                                        timeout=0.8, quiet=True, retries=1)
+            if not self.ramp_is_on():
+                return
             if mode == "auto":
                 await self.wait_at_floor()
                 return
@@ -2020,7 +2040,7 @@ class Bridge:
         """Nobody walking, the belt at the floor: wait for a step to bring the
         walker back (watch_walker cancels this) until EASE_GIVE_UP runs out,
         then pause the belt."""
-        while self.client and self.client.is_connected and self.running_belt:
+        while self.client and self.client.is_connected and self.running_belt and self.ramp_is_on():
             if time.monotonic() - self.session_last_move >= EASE_GIVE_UP:
                 emit({"t": "note", "msg": "nobody walked for a minute, pausing the belt"})
                 if await self.send_command(OP_STOP, bytes([0x02])):
@@ -2040,7 +2060,7 @@ class Bridge:
                 self.phase("setting", f"setting {self.target_speed:.1f} km/h")
                 await self.send_command(OP_SET_SPEED,
                                         round(self.target_speed * 100).to_bytes(2, "little"),
-                                        timeout=2.0)
+                                        timeout=0.8, retries=3)
             self.kick_targets(resume=True)
         except Exception as exc:
             error(f"resuming the set speed failed: {exc}")
@@ -2210,7 +2230,7 @@ class Bridge:
         finally:
             self.client = None
             self.has_control = False
-            self.cancel_ease_task()
+            self.cancel_ease_task(hard=True)
             self.easing = None
             self.connected.clear()
             self.day.save()
