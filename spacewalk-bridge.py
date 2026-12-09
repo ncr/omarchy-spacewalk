@@ -116,18 +116,21 @@ EASE_FLOOR = 1.0          # km/h, the slowest the belt runs; it resumes at this
 # eases in and out (a half cosine): gentle at first, steepest midway, gentle
 # again into the floor. Replies took 100-300 ms on 2026-12-09; one that never
 # came only delays the next step, it no longer makes the step bigger.
-EASE_SECONDS = 4.0        # a pause or stop: you asked, so it is quick
+EASE_SECONDS = 4.0
+# A reply this late will not come: of 108 commands on 2026-12-09 the slowest
+# answered in 299 ms, and the dropped ones never did. Waiting longer only
+# delays the resend.
+REPLY_TIMEOUT = 0.5
 # Nobody walking. The treadmill used to stop by itself 15 s after the last
 # step (all 21 such stops logged 2026-12-07..09); on 2026-12-09 that was
 # turned off in the Urevo app, so the bridge owns the empty belt: it keeps
 # the set speed for EASE_AFTER_SILENCE seconds after the last step, so a
-# break at the desk costs nothing, then eases down over EASE_AUTO_SECONDS and
-# pauses the belt EASE_GIVE_UP seconds after the last step. A step, or a
-# start, at any point brings the set speed back. With the app setting on
-# again the treadmill simply stops at 15 s, before any of this.
+# break at the desk costs nothing, then pauses it the way the pause switch
+# does: down to the floor over EASE_SECONDS and paused there (a 15 s ramp and
+# a wait at the floor until 60 s, tried first, dragged on). A step, or a
+# start, until the pause goes out brings the set speed back. With the app
+# setting on again the treadmill simply stops at 15 s, before any of this.
 EASE_AFTER_SILENCE = 30.0
-EASE_AUTO_SECONDS = 15.0
-EASE_GIVE_UP = 60.0
 
 # bridge.log gets about one line a second while the treadmill is connected and
 # nothing else trims it (70 MB by 2026-09-18). Past this size it becomes
@@ -2005,49 +2008,39 @@ class Bridge:
             # bridge restart came back "no control".
             if not await self.request_control():
                 return
-            seconds = EASE_AUTO_SECONDS if mode == "auto" else EASE_SECONDS
             top = round(self.latest.get("speed", 0), 1)
             count = max(0, round((top - EASE_FLOOR) / 0.1))
             began = time.monotonic()
             for step in range(1, count + 1):
                 # The half cosine v(t) = top - (top - floor)(1 - cos(pi t/T))/2,
                 # solved for the moment it reaches this step's speed.
-                at = began + seconds / math.pi * math.acos(1 - 2 * step / count)
-                await asyncio.sleep(max(0.0, at - time.monotonic()))
+                at = began + EASE_SECONDS / math.pi * math.acos(1 - 2 * step / count)
+                now = time.monotonic()
+                if now > at:
+                    # Running late (a lost reply costs its timeout and a
+                    # resend): the rest of the ramp moves back by as much,
+                    # instead of catching up with several steps at once
+                    # (2.4 to 2.0 km/h within a second at 10:13:17).
+                    began += now - at
+                else:
+                    await asyncio.sleep(at - now)
                 if not self.ramp_is_on():
                     return
                 if not (self.client and self.client.is_connected and self.running_belt):
                     break
                 want = max(EASE_FLOOR, round(top - 0.1 * step, 1))
                 await self.send_command(OP_SET_SPEED, round(want * 100).to_bytes(2, "little"),
-                                        timeout=0.8, quiet=True, retries=1)
-            if not self.ramp_is_on():
+                                        timeout=REPLY_TIMEOUT, quiet=True, retries=1)
+            if not self.ramp_is_on() or not self.running_belt:
                 return
-            if mode == "auto":
-                await self.wait_at_floor()
-                return
-            if not self.running_belt:
-                return
-            if await self.send_command(OP_STOP, bytes([0x02 if mode == "pause" else 0x01])):
+            if await self.send_command(OP_STOP, bytes([0x01 if mode == "stop" else 0x02])):
                 self.day.save()
-                self.phase("stopped", "paused" if mode == "pause" else "stopped")
+                self.phase("stopped", {"stop": "stopped", "pause": "paused"}.get(
+                    mode, "paused — nobody walking"))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # a task's exception would go unreported
             error(f"easing the belt down failed: {exc}")
-
-    async def wait_at_floor(self):
-        """Nobody walking, the belt at the floor: wait for a step to bring the
-        walker back (watch_walker cancels this) until EASE_GIVE_UP runs out,
-        then pause the belt."""
-        while self.client and self.client.is_connected and self.running_belt and self.ramp_is_on():
-            if time.monotonic() - self.session_last_move >= EASE_GIVE_UP:
-                emit({"t": "note", "msg": "nobody walked for a minute, pausing the belt"})
-                if await self.send_command(OP_STOP, bytes([0x02])):
-                    self.day.save()
-                    self.phase("stopped", "paused")
-                return
-            await asyncio.sleep(min(1.0, EASE_GIVE_UP))
 
     async def push_targets_now(self):
         """Straight back to the set speed from wherever the ramp got to; the
@@ -2060,7 +2053,7 @@ class Bridge:
                 self.phase("setting", f"setting {self.target_speed:.1f} km/h")
                 await self.send_command(OP_SET_SPEED,
                                         round(self.target_speed * 100).to_bytes(2, "little"),
-                                        timeout=0.8, retries=3)
+                                        timeout=REPLY_TIMEOUT, retries=3)
             self.kick_targets(resume=True)
         except Exception as exc:
             error(f"resuming the set speed failed: {exc}")

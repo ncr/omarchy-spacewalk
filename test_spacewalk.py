@@ -906,7 +906,7 @@ class EaseTests(ControlTestCase):
     does brings the set speed straight back."""
 
     def fast_ramp(self):
-        for name, value in [("EASE_SECONDS", 0.2), ("EASE_AUTO_SECONDS", 0.2)]:
+        for name, value in [("EASE_SECONDS", 0.2)]:
             self.addCleanup(setattr, bridge, name, getattr(bridge, name))
             setattr(bridge, name, value)
 
@@ -952,35 +952,31 @@ class EaseTests(ControlTestCase):
         self.assertEqual(self.belt_states()[-1], "running")
 
     async def test_nobody_walking_eases_down_and_a_step_brings_it_back(self):
-        self.fast_ramp()
         self.reading(2.5)
         self.bridge.watch_walker({"steps": 1})
         self.bridge.session_last_move = time.monotonic() - bridge.EASE_AFTER_SILENCE - 1
         self.bridge.watch_walker({})
         self.assertEqual(self.bridge.easing, "auto")
-        await asyncio.sleep(0.4)
-        self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
-        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())   # not before EASE_GIVE_UP
+        await asyncio.sleep(1.5)                      # part of the 4 s ramp
+        self.assertLess(self.speeds_sent()[-1], 2.5)
 
-        self.reading(1.0)
+        self.reading(1.8)
         self.bridge.watch_walker({"steps": 1})
         await self.settle()
         self.assertIsNone(self.bridge.easing)
         self.assertEqual(self.speeds_sent()[-1], 2.5)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
 
-    async def test_at_the_floor_the_belt_waits_then_pauses(self):
+    async def test_nobody_walking_pauses_like_the_switch(self):
         self.fast_ramp()
-        self.addCleanup(setattr, bridge, "EASE_GIVE_UP", bridge.EASE_GIVE_UP)
-        bridge.EASE_GIVE_UP = 0.5
         self.reading(2.5)
         self.bridge.watch_walker({"steps": 1})
-        self.bridge.session_last_move = time.monotonic() - 0.1
-        self.bridge.begin_ease("auto")
-        await asyncio.sleep(0.3)
-        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
-        await asyncio.sleep(0.6)
+        self.bridge.session_last_move = time.monotonic() - bridge.EASE_AFTER_SILENCE - 1
+        self.bridge.watch_walker({})
+        await asyncio.sleep(0.5)
         self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
         self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
+        self.assertEqual(self.phases()[-1], "stopped")
 
     async def test_a_short_break_keeps_the_set_speed(self):
         self.reading(2.5)
@@ -1036,6 +1032,29 @@ class EaseTests(ControlTestCase):
         # The lost step goes out once more, then the ramp carries on by 0.1.
         self.assertEqual([round(a - b, 1) for a, b in zip(speeds, speeds[1:])],
                          [0.0] + [0.1] * (len(speeds) - 2))
+
+    async def test_a_late_ramp_moves_back_instead_of_catching_up(self):
+        for name, value in [("EASE_SECONDS", 1.5), ("REPLY_TIMEOUT", 0.3)]:
+            self.addCleanup(setattr, bridge, name, getattr(bridge, name))
+            setattr(bridge, name, value)
+        answer = self.client.write_gatt_char
+        sent = []
+
+        async def lose_third(uuid, data, response=True):
+            if data[0] == bridge.OP_SET_SPEED:
+                sent.append((time.monotonic(), int.from_bytes(data[1:3], "little")))
+                if len(sent) == 3:
+                    self.client.writes.append(bytes(data))
+                    return  # no reply: 0.3 s lost, then a resend
+            await answer(uuid, data, response)
+        self.client.write_gatt_char = lose_third
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        await asyncio.sleep(2.5)
+        steps = [t for i, (t, v) in enumerate(sent) if i == 0 or v != sent[i - 1][1]]
+        gaps = [b - a for a, b in zip(steps, steps[1:])]
+        self.assertEqual(len(steps), 15)
+        self.assertGreater(min(gaps), 0.03)   # no burst after the lost one
 
     async def test_a_lost_set_speed_on_resume_is_sent_again(self):
         answer = self.client.write_gatt_char
