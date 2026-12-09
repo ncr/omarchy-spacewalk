@@ -901,6 +901,43 @@ class RestartWhileSlowingTests(ControlTestCase):
         self.assertFalse(self.bridge.belt_slowing())
 
 
+class SpinUpTests(ControlTestCase):
+    """The set speed goes out on the first reading of a moving belt."""
+
+    async def asyncSetUp(self):
+        self.bridge.target_speed, self.bridge.target_incline = 2.5, 0.0
+        self.bridge.has_control = True
+
+    async def run_targets(self):
+        task = asyncio.create_task(bridge.Bridge.apply_targets(self.bridge))
+        self.addCleanup(task.cancel)
+        return task
+
+    def speed_writes(self):
+        return [w for w in self.client.writes if w[0] == bridge.OP_SET_SPEED]
+
+    async def test_target_goes_out_as_soon_as_the_belt_moves(self):
+        self.reading(0.0)
+        task = await self.run_targets()
+        await asyncio.sleep(0.5)                 # the countdown
+        self.assertEqual(self.speed_writes(), [])
+        self.reading(1.0)
+        await asyncio.sleep(0.25)
+        self.assertEqual(self.speed_writes(), [bytes([bridge.OP_SET_SPEED, 0xfa, 0x00])])
+        self.reading(2.5)
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(self.phases()[-1], "running")
+
+    async def test_a_belt_that_never_moves_fails(self):
+        self.addCleanup(setattr, bridge, "SPINUP_SECONDS", bridge.SPINUP_SECONDS)
+        bridge.SPINUP_SECONDS = 0.3
+        self.reading(0.0)
+        task = await self.run_targets()
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(self.phases()[-1], "failed")
+        self.assertEqual(self.speed_writes(), [])
+
+
 class EaseTests(ControlTestCase):
     """The bridge slows the belt down itself, so a start, or a step, while it
     does brings the set speed straight back."""

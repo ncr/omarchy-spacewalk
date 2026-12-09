@@ -121,6 +121,9 @@ EASE_SECONDS = 4.0
 # answered in 299 ms, and the dropped ones never did. Waiting longer only
 # delays the resend.
 REPLY_TIMEOUT = 0.5
+# Longest a started belt may take to move before the start counts as failed
+# (it moved after 3-4 s in all 20 starts logged 2026-12-07..09).
+SPINUP_SECONDS = 12.0
 # Nobody walking. The treadmill used to stop by itself 15 s after the last
 # step (all 21 such stops logged 2026-12-07..09); on 2026-12-09 that was
 # turned off in the Urevo app, so the bridge owns the empty belt: it keeps
@@ -1808,36 +1811,33 @@ class Bridge:
         return speed_ok and incline_ok
 
     async def apply_targets(self, resume: bool = False):
-        """Keeps sending speed and incline after start until the treadmill
-        shows them.
+        """Sends speed and incline after start, as soon as the belt moves,
+        until the treadmill shows them.
 
-        The rhythm was tuned on the hardware: the first attempt only after
-        9 s, because a command sent earlier vanishes without a reply — the
-        treadmill spins up to 1 km/h and only then listens. Then every 3 s,
-        with a short wait for the confirmation: no reply means "ignored", so
-        there is no point waiting the full 10 s as at start.
-
-        A resume from pause skips the spin-up wait and pushes every 1.5 s
-        instead: the belt is back under way within a second or two, and the
-        targets should land before the walker settles into 1 km/h.
+        The treadmill counts down 3-4 s after a start before the belt moves
+        (20 starts logged 2026-12-07..09; the start itself is answered within
+        300 ms) and drops a target sent before that without a reply. Once the
+        belt reads 1 km/h it takes one. The bridge used to wait out a fixed
+        9 s, or 1.5 s past the movement on a resume, and a start after a
+        bridge restart, which cannot tell a pause from a stop, took the slow
+        way: 10-11 s to the set speed instead of 5. Now the target goes out
+        on the first reading of a moving belt, resent at once if dropped.
         """
-        if resume:
-            self.phase("spinup", "resuming, sending speed and incline")
-        else:
-            self.phase("spinup", "belt is starting, waiting for it to come up to speed")
-            await asyncio.sleep(6.0)
-        pace = 1.5 if resume else 3.0
-        reply_wait = 2.0 if resume else 4.0
-        for attempt in range(14 if resume else 10):
-            await asyncio.sleep(pace)
+        self.phase("spinup", "resuming, sending speed and incline" if resume
+                   else "belt is starting, waiting for it to come up to speed")
+        deadline = time.monotonic() + SPINUP_SECONDS
+        while self.latest.get("speed", 0) <= 0 and time.monotonic() < deadline:
             if not self.client or not self.client.is_connected:
                 self.phase("error", "the treadmill disconnected")
                 return
-            # The belt stopped (the treadmill stops itself when nobody is on
-            # it) — sending targets to a stopped machine yields only errors.
+            await asyncio.sleep(0.1)
+        for attempt in range(10):
+            if not self.client or not self.client.is_connected:
+                self.phase("error", "the treadmill disconnected")
+                return
+            # A belt that never started, or stopped again (the safety key,
+            # the remote): targets sent to it yield only errors.
             if self.latest.get("speed", 0) <= 0:
-                if resume and attempt < 8:
-                    continue  # a resumed belt reports zero for a moment
                 self.phase("failed", "the belt did not start")
                 return
             if self.targets_reached():
@@ -1853,12 +1853,14 @@ class Bridge:
                 self.phase("setting", f"setting {self.target_speed:.1f} km/h")
                 await self.send_command(OP_SET_SPEED,
                                         round(self.target_speed * 100).to_bytes(2, "little"),
-                                        timeout=reply_wait)
+                                        timeout=REPLY_TIMEOUT, retries=2, quiet=True)
             elif self.target_incline is not None and abs(self.latest.get("incline", 0) - self.target_incline) >= 0.05:
                 self.phase("setting", f"setting incline {round(self.target_incline)}")
                 await self.send_command(OP_SET_INCLINATION,
                                         round(self.target_incline * 10).to_bytes(2, "little", signed=True),
-                                        timeout=reply_wait)
+                                        timeout=REPLY_TIMEOUT, retries=2, quiet=True)
+            # The next reading, a second apart, shows whether it took.
+            await asyncio.sleep(1.0)
         self.phase("running" if self.targets_reached() else "partial", self.running_text())
 
     def running_text(self) -> str:
