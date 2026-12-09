@@ -782,10 +782,8 @@ class ControlClient:
         return [w[0] for w in self.writes]
 
 
-class RestartWhileSlowingTests(StateDirTestCase, unittest.IsolatedAsyncioTestCase):
-    """The treadmill reports zero speed as soon as it starts slowing down and
-    drops a start sent before it reports the halt 7-8 s later. A start in
-    that window waits for the halt and goes out the moment it comes."""
+class ControlTestCase(StateDirTestCase, unittest.IsolatedAsyncioTestCase):
+    """A bridge connected to a ControlClient, its target loop stubbed out."""
 
     def setUp(self):
         super().setUp()
@@ -804,6 +802,7 @@ class RestartWhileSlowingTests(StateDirTestCase, unittest.IsolatedAsyncioTestCas
     async def asyncTearDown(self):
         if self.bridge.start_task:
             self.bridge.start_task.cancel()
+        self.bridge.cancel_ease_task()
         await settle()   # the targets file lands before the directory goes
 
     def reading(self, kmh):
@@ -817,6 +816,13 @@ class RestartWhileSlowingTests(StateDirTestCase, unittest.IsolatedAsyncioTestCas
         for _ in range(5):
             await asyncio.sleep(0)
         await settle()
+
+
+
+class RestartWhileSlowingTests(ControlTestCase):
+    """The treadmill reports zero speed as soon as it starts slowing down and
+    drops a start sent before it reports the halt 7-8 s later. A start in
+    that window waits for the halt and goes out the moment it comes."""
 
     async def coasting(self):
         self.reading(2.5)
@@ -837,9 +843,11 @@ class RestartWhileSlowingTests(StateDirTestCase, unittest.IsolatedAsyncioTestCas
         self.assertEqual(self.resumes, [True])   # the fast resume rhythm
         self.assertNotIn("paused", self.phases())
 
-    async def test_pause_then_start_at_once(self):
-        self.reading(2.5)
+    async def test_pause_at_the_floor_then_start_at_once(self):
+        self.reading(1.0)   # nothing to ease: the treadmill's own pause
         await self.bridge.handle_line("pause")
+        self.assertIn(bridge.OP_STOP, self.client.opcodes())
+        self.reading(0.0)
         await self.bridge.handle_line("start")
         await self.settle()
         self.assertEqual(self.client.opcodes().count(bridge.OP_START), 0)
@@ -891,6 +899,105 @@ class RestartWhileSlowingTests(StateDirTestCase, unittest.IsolatedAsyncioTestCas
         await self.coasting()
         self.reading(1.0)
         self.assertFalse(self.bridge.belt_slowing())
+
+
+class EaseTests(ControlTestCase):
+    """The bridge slows the belt down itself, so a start, or a step, while it
+    does brings the set speed straight back."""
+
+    def fast_ramp(self):
+        for name, value in [("EASE_SECONDS", 0.2), ("EASE_TICK", 0.02)]:
+            self.addCleanup(setattr, bridge, name, getattr(bridge, name))
+            setattr(bridge, name, value)
+
+    def speeds_sent(self):
+        return [int.from_bytes(w[1:3], "little") / 100
+                for w in self.client.writes if w[0] == bridge.OP_SET_SPEED]
+
+    def belt_states(self):
+        return [e["state"] for e in self.events if e["t"] == "belt"]
+
+    async def asyncSetUp(self):
+        self.bridge.target_speed, self.bridge.target_incline = 2.5, 0.0
+
+    async def test_pause_eases_down_then_pauses(self):
+        self.fast_ramp()
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        self.assertEqual(self.belt_states()[-1], "easing")
+        await asyncio.sleep(0.4)
+        speeds = self.speeds_sent()
+        self.assertEqual(speeds, sorted(speeds, reverse=True))
+        self.assertGreaterEqual(len(speeds), 3)       # steps, not one jump
+        self.assertEqual(speeds[-1], bridge.EASE_FLOOR)
+        self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
+
+    async def test_a_second_pause_does_not_cut_the_ramp_short(self):
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        await self.bridge.handle_line("pause")
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
+        self.assertEqual(self.bridge.easing, "pause")
+
+    async def test_start_while_easing_goes_straight_back(self):
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        await asyncio.sleep(0.6)                      # a step or two down
+        await self.bridge.handle_line("start")
+        await self.settle()
+        self.assertEqual(self.speeds_sent()[-1], 2.5)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
+        self.assertNotIn(bridge.OP_START, self.client.opcodes())
+        self.assertIsNone(self.bridge.easing)
+        self.assertEqual(self.belt_states()[-1], "running")
+
+    async def test_nobody_walking_eases_down_and_a_step_brings_it_back(self):
+        self.fast_ramp()
+        self.reading(2.5)
+        self.bridge.watch_walker({"steps": 1})
+        self.bridge.session_last_move = time.monotonic() - bridge.EASE_AFTER_SILENCE - 1
+        self.bridge.watch_walker({})
+        self.assertEqual(self.bridge.easing, "auto")
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())   # the treadmill stops itself
+
+        self.reading(1.0)
+        self.bridge.watch_walker({"steps": 1})
+        await self.settle()
+        self.assertIsNone(self.bridge.easing)
+        self.assertEqual(self.speeds_sent()[-1], 2.5)
+
+    async def test_a_belt_nobody_stepped_on_is_left_alone(self):
+        self.reading(2.5)
+        self.bridge.session_last_move = time.monotonic() - 60
+        self.bridge.watch_walker({})
+        self.assertIsNone(self.bridge.easing)
+
+    async def test_the_treadmills_own_stop_takes_over(self):
+        self.fast_ramp()
+        self.reading(2.5)
+        self.bridge.watch_walker({"steps": 1})
+        self.bridge.session_last_move = time.monotonic() - 10
+        self.bridge.watch_walker({})
+        self.reading(0.0)
+        self.assertIsNone(self.bridge.easing)
+        self.assertTrue(self.bridge.belt_slowing())
+        await self.bridge.handle_line("start")
+        self.assertEqual(self.phases()[-1], "waiting")
+
+    async def test_ramp_steps_without_reply_stay_out_of_the_panel(self):
+        self.fast_ramp()
+
+        async def silent(uuid, data, response=True):
+            self.client.writes.append(bytes(data))
+        self.client.write_gatt_char = silent
+        self.reading(2.5)
+        self.bridge.has_control = True
+        self.bridge.begin_ease("auto")
+        await asyncio.sleep(0.1)
+        self.bridge.cancel_ease_task()
+        self.assertFalse([e for e in self.events if e["t"] == "error"])
 
 
 class LogCapTests(StateDirTestCase):

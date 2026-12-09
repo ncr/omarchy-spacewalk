@@ -105,6 +105,23 @@ SESSION_IDLE_GAP = 90
 # 8 s after it was taken at once.
 SLOWDOWN_SECONDS = 9.5
 
+# So the bridge does the slowing down itself, in steps of speed the treadmill
+# takes at once, and leaves the treadmill's own stop only the last bit from
+# the slowest speed. A pause eases the belt down to EASE_FLOOR over
+# EASE_SECONDS and only then pauses it; a start meanwhile goes straight back
+# to the set speed. The treadmill also stops by itself 15 s after the last
+# step (every one of 21 such stops logged 2026-12-07..09), so after
+# EASE_AFTER_SILENCE seconds without a step the bridge eases the belt down on
+# its own, and the next step, or a start, brings it back.
+EASE_FLOOR = 1.0          # km/h, the slowest the belt runs; it resumes at this
+EASE_SECONDS = 4.0
+EASE_TICK = 0.5
+# Steps come about once a second; of ~17,000 gaps logged 2026-12-07..09 the
+# longer ones (4-5 s) were the first step after a start, which waits for a
+# walker anyway, so 6 s of silence means one has left. Eased by 10 s, the belt
+# then runs at the floor until the treadmill stops it at 15.
+EASE_AFTER_SILENCE = 6.0
+
 # bridge.log gets about one line a second while the treadmill is connected and
 # nothing else trims it (70 MB by 2026-09-18). Past this size it becomes
 # bridge.log.1, replacing the previous one, so both never exceed twice the cap.
@@ -183,6 +200,11 @@ def emit(obj, log=True):
     # Copy to a file: the shell consumes the bridge's stdout, so without this
     # there is no way to see what the treadmill says while the plugin runs.
     DISK.submit(log_quietly, f"{datetime.now().isoformat(timespec='seconds')} {line}\n")
+
+
+def log_failure(msg: str):
+    """An error that goes to the log only, not to the panel."""
+    emit({"t": "note", "msg": msg})
 
 
 def log_quietly(text: str):
@@ -1254,6 +1276,17 @@ class Bridge:
         self.halted = asyncio.Event()
         self.start_task: asyncio.Task | None = None
         self.waiting_for_halt = False
+        # None, or why the bridge is easing the belt down (see EASE_FLOOR):
+        # "auto" (nobody walks), "pause" or "stop" (a command, sent at the floor).
+        self.easing: str | None = None
+        self.ease_task: asyncio.Task | None = None
+        self.resume_task: asyncio.Task | None = None
+        # A step since the belt last started: only a belt someone walked on
+        # and left is eased down, not one started for a walker yet to come.
+        self.walker_seen = False
+        # The ramp, the target loop and the panel's commands share one control
+        # point and one reply queue: one command at a time.
+        self.command_lock = asyncio.Lock()
 
     @property
     def running_belt(self) -> bool:
@@ -1567,6 +1600,8 @@ class Bridge:
         put the old value back."""
         if self.busy_phase or time.monotonic() < self.hold_until:
             return
+        if self.easing is not None:
+            return  # our own ramp, not the walker's choice
         if self.targets_task and not self.targets_task.done():
             return
         if sample.get("speed", 0) <= 0:
@@ -1616,11 +1651,16 @@ class Bridge:
         if speed is not None:
             if speed <= 0 < self.latest.get("speed", 0):
                 self.begin_slowdown()
+                # The treadmill's own stop took over from the ramp.
+                if self.easing == "auto":
+                    self.cancel_ease_task()
+                self.easing = None
             elif speed > 0:
                 self.slowing_since = None
         self.latest = sample
         self.adopt_targets(sample)
         self.track_session(applied)
+        self.watch_walker(applied)
         job = self.day.save()
         if applied:
             self.persist_open_session()
@@ -1674,6 +1714,7 @@ class Bridge:
                 self.phase("paused" if paused else "stopped",
                            "paused — you stepped off the belt" if paused else "stopped")
             self.end_slowdown()
+            self.end_ease()
             self.day.save()
         elif raw[:1] == b"\x03":  # safety key
             self.belt_state = "stopped"
@@ -1683,12 +1724,15 @@ class Bridge:
             if self.cancel_waiting_start():
                 self.phase("stopped", "stopped by the safety key")
             self.end_slowdown()
+            self.end_ease()
             self.day.save()
         elif raw[:1] == b"\x04":
             # A start from the treadmill's own remote while ours was waiting
             # for the halt: it is under way already, only the targets are left.
             resumed = self.cancel_waiting_start() or self.belt_state == "paused"
             self.end_slowdown()
+            self.end_ease()
+            self.walker_seen = False
             self.belt_state = "running"
             emit({"t": "belt", "state": self.belt_state})
             # Stepping back on the belt resumes it, but at the treadmill's own
@@ -1701,7 +1745,20 @@ class Bridge:
 
     # The treadmill confirms a start as late as 7 s in (seen in the log), so
     # a shorter timeout turned a successful command into an error.
-    async def send_command(self, opcode: int, payload: bytes = b"", timeout: float = 10.0) -> bool:
+    async def send_command(self, opcode: int, payload: bytes = b"", timeout: float = 10.0,
+                           quiet: bool = False) -> bool:
+        """`quiet` keeps a failure out of the panel: a ramp step that gets no
+        reply is followed by the next one anyway."""
+        async with self.command_lock:
+            began = time.monotonic()
+            ok = await self.send_command_now(opcode, payload, timeout,
+                                             error if not quiet else log_failure)
+            # How long the treadmill takes to answer, to tune the ramps by.
+            emit({"t": "cmd", "op": f"0x{opcode:02x}", "arg": payload.hex(),
+                  "ok": ok, "ms": round((time.monotonic() - began) * 1000)})
+            return ok
+
+    async def send_command_now(self, opcode: int, payload: bytes, timeout: float, error) -> bool:
         if not self.client or not self.client.is_connected:
             error("the treadmill is not connected")
             return False
@@ -1847,6 +1904,7 @@ class Bridge:
             error(f"start failed: {exc}")
 
     async def start_belt(self):
+        self.walker_seen = False
         self.phase("control", "taking control of the treadmill")
         if not await self.request_control():
             self.phase("error", "the treadmill would not hand over control")
@@ -1861,6 +1919,100 @@ class Bridge:
         if not await self.send_command(OP_START):
             self.phase("unconfirmed", "no reply, checking whether the belt moved")
         self.kick_targets(resume=resuming)
+
+    # ---- easing the belt down
+
+    def watch_walker(self, applied: dict):
+        """Steps tell a walker from an empty belt (see walker_on_belt). A
+        walker who leaves gets the belt eased down before the treadmill stops
+        it; one who comes back while it eases gets the set speed back."""
+        if applied.get("steps", 0) > 0 and self.running_belt:
+            if self.easing == "auto":
+                self.leave_ease()
+                self.resume_task = asyncio.create_task(self.push_targets_now())
+            self.walker_seen = True
+            return
+        if (self.easing is None and self.walker_seen and self.running_belt
+                and self.latest.get("speed", 0) > EASE_FLOOR + 0.05
+                and not self.busy_phase
+                and not (self.targets_task and not self.targets_task.done())
+                and time.monotonic() - self.session_last_move >= EASE_AFTER_SILENCE):
+            self.begin_ease("auto")
+
+    def begin_ease(self, mode: str):
+        self.cancel_ease_task()
+        self.easing = mode
+        self.belt_state = "easing"
+        emit({"t": "belt", "state": self.belt_state})
+        self.phase("easing", "nobody walking, easing the belt down" if mode == "auto"
+                   else f"easing the belt down to {'pause' if mode == 'pause' else 'stop'}")
+        self.ease_task = asyncio.create_task(self.ease_down(mode))
+
+    def cancel_ease_task(self):
+        if self.ease_task and not self.ease_task.done():
+            self.ease_task.cancel()
+        self.ease_task = None
+
+    def end_ease(self):
+        """The treadmill reported a halt or a start: no ramp of ours is left."""
+        if self.easing == "auto":
+            self.cancel_ease_task()
+        self.easing = None
+
+    def leave_ease(self) -> bool:
+        """Back from easing to walking: the belt runs on, the ramp stops."""
+        if self.easing is None:
+            return False
+        self.cancel_ease_task()
+        self.easing = None
+        # Brought back by a start, the belt waits for a walker again before
+        # it eases down by itself; a step sets this right back.
+        self.walker_seen = False
+        self.belt_state = "running"
+        emit({"t": "belt", "state": self.belt_state})
+        return True
+
+    async def ease_down(self, mode: str):
+        """Steps the speed down to EASE_FLOOR along a straight line in time,
+        so a slow reply makes the next step bigger, not the ramp longer. A
+        pause or stop goes out at the floor."""
+        try:
+            top = self.latest.get("speed", 0)
+            began = time.monotonic()
+            sent = top
+            while self.client and self.client.is_connected and self.running_belt:
+                done = min(1.0, (time.monotonic() - began) / EASE_SECONDS)
+                want = round(max(EASE_FLOOR, top - (top - EASE_FLOOR) * done), 1)
+                if sent - want >= 0.1 - 1e-6:
+                    await self.send_command(OP_SET_SPEED, round(want * 100).to_bytes(2, "little"),
+                                            timeout=2.0, quiet=True)
+                    sent = want
+                if done >= 1.0:
+                    break
+                await asyncio.sleep(EASE_TICK)
+            if mode == "auto" or not self.running_belt:
+                return
+            if await self.send_command(OP_STOP, bytes([0x02 if mode == "pause" else 0x01])):
+                self.day.save()
+                self.phase("stopped", "paused" if mode == "pause" else "stopped")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # a task's exception would go unreported
+            error(f"easing the belt down failed: {exc}")
+
+    async def push_targets_now(self):
+        """Straight back to the set speed from wherever the ramp got to; the
+        target loop then checks it and sets the incline."""
+        try:
+            self.hold_targets()
+            if self.target_speed is not None and self.running_belt:
+                self.phase("setting", f"setting {self.target_speed:.1f} km/h")
+                await self.send_command(OP_SET_SPEED,
+                                        round(self.target_speed * 100).to_bytes(2, "little"),
+                                        timeout=2.0)
+            self.kick_targets(resume=True)
+        except Exception as exc:
+            error(f"resuming the set speed failed: {exc}")
 
     async def handle_line(self, line: str):
         parts = line.strip().split()
@@ -1890,6 +2042,8 @@ class Bridge:
             self.publish_targets()
             if self.belt_slowing():
                 self.start_after_slowdown()
+            elif self.leave_ease():
+                await self.push_targets_now()
             else:
                 await self.start_belt()
             return
@@ -1899,6 +2053,16 @@ class Bridge:
             self.phase("stopped", "stopped" if cmd == "stop" else "paused")
         if not await self.request_control():
             return
+
+        # A running belt is eased down first; a pause during an auto ease
+        # carries on from where that ramp got to.
+        if cmd in ("stop", "pause") and self.easing == cmd:
+            return  # already on its way down
+        if cmd in ("stop", "pause") and (
+                self.easing is not None or self.latest.get("speed", 0) > EASE_FLOOR + 0.05):
+            if self.running_belt:
+                self.begin_ease(cmd)
+                return
 
         if cmd == "stop":
             if await self.send_command(OP_STOP, bytes([0x01])):
@@ -1914,6 +2078,8 @@ class Bridge:
                 self.phase("stopped", "paused")
         elif cmd == "speed" and args:
             kmh = max(0.0, float(args[0]))
+            # A speed of your choosing ends any easing down.
+            self.leave_ease()
             self.target_speed = kmh
             self.hold_targets()
             self.publish_targets()
@@ -2013,6 +2179,8 @@ class Bridge:
         finally:
             self.client = None
             self.has_control = False
+            self.cancel_ease_task()
+            self.easing = None
             self.connected.clear()
             self.day.save()
             self.close_session()

@@ -30,8 +30,9 @@ Item {
     readonly property string device: read("Device", "")
     readonly property real speed: read("Speed", 0)
     readonly property real incline: read("Incline", 0)
-    readonly property bool walking: connected && speed > 0.1
-    // running | paused | stopped — from the treadmill's status messages.
+    readonly property bool walking: connected && speed > 0.1 && beltState !== "easing"
+    // running | easing | paused | stopped — from the treadmill's status
+    // messages; easing is the bridge slowing the belt down itself.
     readonly property string beltState: read("BeltState", "stopped")
     readonly property bool paused: beltState === "paused"
     readonly property string today: read("Day", "")

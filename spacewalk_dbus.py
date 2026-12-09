@@ -39,7 +39,7 @@ PROPERTIES = [
     # connected | disconnected | not_found | stopping
     ("LinkState", "s", "starting"),
     ("Device", "s", ""),                 # the treadmill's name, once found
-    ("BeltState", "s", "stopped"),       # running | paused | stopped
+    ("BeltState", "s", "stopped"),       # running | easing | paused | stopped
     ("Speed", "d", 0.0),                 # km/h, as measured
     ("Incline", "d", 0.0),               # %
     ("TargetSpeed", "d", math.nan),      # what start and the arrows ask for

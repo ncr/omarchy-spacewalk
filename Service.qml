@@ -76,7 +76,9 @@ Item {
     if (busy && !wasBusy) busySince = Date.now()
     wasBusy = busy
   }
-  // running | paused | stopped. Paused means you stepped off the belt and can
+  // running | easing | paused | stopped. Easing means the bridge is slowing the
+  // belt down itself (a pause, or nobody walking) and a start or a step brings
+  // the set speed back at once. Paused means you stepped off the belt and can
   // resume; stopped, that the treadmill halted on command or via the switch.
   property string beltState: "stopped"
   // Totals from recent days: {"2026-09-01": {steps, distance_m, kcal, elapsed_s}}.
@@ -261,6 +263,7 @@ Item {
       history = msg.days || ({})
     } else if (msg.t === "belt") {
       beltState = msg.state || "stopped"
+      walking = speed > 0.1 && beltState !== "easing"
     } else if (msg.t === "targets") {
       if (msg.target_speed !== null && msg.target_speed !== undefined) targetSpeed = msg.target_speed
       if (msg.target_incline !== null && msg.target_incline !== undefined) targetIncline = msg.target_incline
@@ -297,7 +300,9 @@ Item {
     lastDataAt = Date.now()
     if (msg.speed !== undefined) {
       speed = msg.speed
-      walking = msg.speed > 0.1
+      // A belt the bridge eases down still moves, but the walk is over: the
+      // switch shows it off, so the next press is a start, not a second pause.
+      walking = msg.speed > 0.1 && beltState !== "easing"
     }
     if (msg.incline !== undefined) incline = msg.incline
     if (msg.elapsed_s !== undefined) sessionElapsedS = msg.elapsed_s
