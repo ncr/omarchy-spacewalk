@@ -110,29 +110,24 @@ SLOWDOWN_SECONDS = 9.5
 # takes at once, and leaves the treadmill's own stop only the last bit from
 # the slowest speed. A pause eases the belt down to EASE_FLOOR over
 # EASE_SECONDS and only then pauses it; a start meanwhile goes straight back
-# to the set speed. The treadmill also stops by itself 15 s after the last
-# step (every one of 21 such stops logged 2026-12-07..09), so after
-# EASE_AFTER_SILENCE seconds without a step the bridge eases the belt down on
-# its own, and the next step, or a start, brings it back.
+# to the set speed.
 EASE_FLOOR = 1.0          # km/h, the slowest the belt runs; it resumes at this
 # The ramp goes down 0.1 km/h at a time, the treadmill's own resolution, and
 # eases in and out (a half cosine): gentle at first, steepest midway, gentle
 # again into the floor. Replies took 100-300 ms on 2026-12-09; one that never
 # came only delays the next step, it no longer makes the step bigger.
 EASE_SECONDS = 4.0        # a pause or stop: you asked, so it is quick
-EASE_AUTO_SECONDS = 7.0   # nobody walking: as long as the 15 s allow
-# At the floor the bridge nudges the speed (floor + 0.1, floor, ...) every
-# EASE_NUDGE seconds, to learn whether a command restarts the treadmill's own
-# 15 s countdown (2026-12-09 trial: the log shows whether the belt still
-# stopped 15 s after the last step). If it does, the belt waits at the floor
-# until EASE_GIVE_UP seconds after the last step and the bridge pauses it.
-EASE_NUDGE = 2.0
+# Nobody walking. The treadmill used to stop by itself 15 s after the last
+# step (all 21 such stops logged 2026-12-07..09); on 2026-12-09 that was
+# turned off in the Urevo app, so the bridge owns the empty belt: it keeps
+# the set speed for EASE_AFTER_SILENCE seconds after the last step, so a
+# break at the desk costs nothing, then eases down over EASE_AUTO_SECONDS and
+# pauses the belt EASE_GIVE_UP seconds after the last step. A step, or a
+# start, at any point brings the set speed back. With the app setting on
+# again the treadmill simply stops at 15 s, before any of this.
+EASE_AFTER_SILENCE = 30.0
+EASE_AUTO_SECONDS = 15.0
 EASE_GIVE_UP = 60.0
-# Steps come about once a second; of ~17,000 gaps logged 2026-12-07..09 the
-# longer ones (4-5 s) were the first step after a start, which waits for a
-# walker anyway, so 6 s of silence means one has left. Eased by 10 s, the belt
-# then runs at the floor until the treadmill stops it at 15.
-EASE_AFTER_SILENCE = 6.0
 
 # bridge.log gets about one line a second while the treadmill is connected and
 # nothing else trims it (70 MB by 2026-09-18). Past this size it becomes
@@ -2022,10 +2017,9 @@ class Bridge:
             error(f"easing the belt down failed: {exc}")
 
     async def wait_at_floor(self):
-        """Nobody walking, the belt at the floor: nudge it until a step
-        brings the walker back (watch_walker cancels this), the treadmill
-        stops it, or EASE_GIVE_UP runs out and the bridge pauses it."""
-        nudge = 0
+        """Nobody walking, the belt at the floor: wait for a step to bring the
+        walker back (watch_walker cancels this) until EASE_GIVE_UP runs out,
+        then pause the belt."""
         while self.client and self.client.is_connected and self.running_belt:
             if time.monotonic() - self.session_last_move >= EASE_GIVE_UP:
                 emit({"t": "note", "msg": "nobody walked for a minute, pausing the belt"})
@@ -2033,13 +2027,7 @@ class Bridge:
                     self.day.save()
                     self.phase("stopped", "paused")
                 return
-            await asyncio.sleep(EASE_NUDGE)
-            nudge ^= 1
-            want = round(EASE_FLOOR + 0.1 * nudge, 1)
-            emit({"t": "note", "msg": f"nudge {want:.1f} km/h, "
-                  f"{time.monotonic() - self.session_last_move:.0f} s after the last step"})
-            await self.send_command(OP_SET_SPEED, round(want * 100).to_bytes(2, "little"),
-                                    timeout=1.0, quiet=True)
+            await asyncio.sleep(min(1.0, EASE_GIVE_UP))
 
     async def push_targets_now(self):
         """Straight back to the set speed from wherever the ramp got to; the

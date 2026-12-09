@@ -968,19 +968,26 @@ class EaseTests(ControlTestCase):
         self.assertIsNone(self.bridge.easing)
         self.assertEqual(self.speeds_sent()[-1], 2.5)
 
-    async def test_at_the_floor_the_belt_is_nudged_then_paused(self):
+    async def test_at_the_floor_the_belt_waits_then_pauses(self):
         self.fast_ramp()
-        for name, value in [("EASE_NUDGE", 0.02), ("EASE_GIVE_UP", 0.5)]:
-            self.addCleanup(setattr, bridge, name, getattr(bridge, name))
-            setattr(bridge, name, value)
+        self.addCleanup(setattr, bridge, "EASE_GIVE_UP", bridge.EASE_GIVE_UP)
+        bridge.EASE_GIVE_UP = 0.5
         self.reading(2.5)
         self.bridge.watch_walker({"steps": 1})
         self.bridge.session_last_move = time.monotonic() - 0.1
         self.bridge.begin_ease("auto")
-        await asyncio.sleep(0.8)
-        speeds = self.speeds_sent()
-        self.assertIn(1.1, speeds[15:])               # nudges after the ramp
+        await asyncio.sleep(0.3)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
+        await asyncio.sleep(0.6)
+        self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
         self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
+
+    async def test_a_short_break_keeps_the_set_speed(self):
+        self.reading(2.5)
+        self.bridge.watch_walker({"steps": 1})
+        self.bridge.session_last_move = time.monotonic() - 20
+        self.bridge.watch_walker({})
+        self.assertIsNone(self.bridge.easing)
 
     async def test_ease_after_a_reconnect_takes_control_first(self):
         self.fast_ramp()
