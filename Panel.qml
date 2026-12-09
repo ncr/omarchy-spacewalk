@@ -95,6 +95,9 @@ Panel {
   // Where the notches go: one between each two numbers of the countdown.
   property var countdownTicks: []
   property int countdownFrom: 3
+  // On through the countdown and the hand-back to the goal caption after it.
+  property bool captionBeats: false
+  Timer { id: captionBeatsOff; interval: 600; onTriggered: root.captionBeats = false }
 
   function lendBar() {
     if (!service) return
@@ -109,6 +112,8 @@ Panel {
     countdownTicks = ticks
     countdown = barLent ? countdown : Math.min(0.94, 0.94 * elapsed / expect)
     countdownOpacity = 1
+    captionBeatsOff.stop()
+    captionBeats = true
     barLent = true
     countUp.firstDuration = Math.max(1, expect - elapsed)
     countUp.restart()
@@ -172,7 +177,7 @@ Panel {
         NumberAnimation { target: root; property: "countdownOpacity"; to: 0; duration: Style.duration(380); easing.type: Easing.InOutSine }
       }
     }
-    ScriptAction { script: { root.barLent = false; root.countdown = 0 } }
+    ScriptAction { script: { root.barLent = false; root.countdown = 0; captionBeatsOff.restart() } }
   }
 
   // Trouble is described matter-of-factly; only when all is well does the
@@ -624,6 +629,7 @@ Panel {
           }
 
           Text {
+            id: captionText
             width: parent.width
             height: Math.round(Style.font.bodySmall * 1.6)
             horizontalAlignment: Text.AlignHCenter
@@ -632,6 +638,17 @@ Panel {
             text: root.caption
             color: root.fg
             opacity: 0.7
+            // The countdown's lines dip out and back in, the numbers too, so
+            // each second lands as a beat. Off otherwise: hovering the grid
+            // swaps this line many times a second.
+            Behavior on text {
+              enabled: root.captionBeats
+              SequentialAnimation {
+                NumberAnimation { target: captionText; property: "opacity"; to: 0; duration: Style.duration(90); easing.type: Easing.InSine }
+                PropertyAction {}
+                NumberAnimation { target: captionText; property: "opacity"; to: 0.7; duration: Style.duration(160); easing.type: Easing.OutSine }
+              }
+            }
             font.family: root.family
             font.pixelSize: Style.font.bodySmall
           }
