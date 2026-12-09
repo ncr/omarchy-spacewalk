@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 def module(name, filename):
@@ -899,6 +900,60 @@ class RestartWhileSlowingTests(ControlTestCase):
         await self.coasting()
         self.reading(1.0)
         self.assertFalse(self.bridge.belt_slowing())
+
+
+class CountdownTests(unittest.TestCase):
+    """The treadmill's countdown from a start to a moving belt, measured."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(bridge, "SPINUP_PATH", Path(self.tmp.name) / "spinup.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.events = []
+        emit = mock.patch.object(bridge, "emit", self.events.append)
+        emit.start()
+        self.addCleanup(emit.stop)
+        writes = mock.patch.object(bridge, "LATEST")
+        self.latest = writes.start()
+        self.addCleanup(writes.stop)
+
+    def test_expects_the_default_before_any_start(self):
+        spin = bridge.SpinUp()
+        spin.begin()
+        self.assertEqual(self.events, [{"t": "spinup", "expect_ms": bridge.SPINUP_DEFAULT_MS}])
+
+    def test_expects_the_median_of_recent_starts(self):
+        bridge.SPINUP_PATH.write_text(json.dumps({"recent": [3400, 3900, 3500]}))
+        spin = bridge.SpinUp()
+        spin.begin()
+        self.assertEqual(self.events[-1]["expect_ms"], 3500)
+
+    def test_a_moved_belt_is_measured_once(self):
+        spin = bridge.SpinUp()
+        with mock.patch.object(bridge.time, "monotonic", side_effect=[100.0, 103.25]):
+            spin.begin()
+            spin.moved()
+            spin.moved()                # the reading after the status
+        self.assertEqual(self.events[1:], [{"t": "spinup", "moved_ms": 3250}])
+        self.assertEqual(spin.recent, [3250])
+        self.latest.put.assert_called_once_with(bridge.SPINUP_PATH, '{"recent": [3250]}')
+
+    def test_a_held_up_start_is_not_learned(self):
+        spin = bridge.SpinUp()
+        with mock.patch.object(bridge.time, "monotonic", side_effect=[100.0, 112.0]):
+            spin.begin()
+            spin.moved()
+        self.assertEqual(spin.recent, [])
+
+    def test_a_cancelled_start_measures_nothing(self):
+        spin = bridge.SpinUp()
+        spin.begin()
+        spin.cancel()
+        spin.moved()
+        self.assertEqual([e for e in self.events if "moved_ms" in e], [])
+        self.assertEqual(self.events[-1], {"t": "spinup", "cancelled": True})
 
 
 class SpinUpTests(ControlTestCase):

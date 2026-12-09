@@ -88,6 +88,7 @@ LOG_PATH = STATE_DIR / "bridge.log"
 SESSIONS_PATH = STATE_DIR / "sessions.jsonl"
 OPEN_SESSION_PATH = STATE_DIR / "session-open.json"
 TARGETS_PATH = STATE_DIR / "targets.json"
+SPINUP_PATH = STATE_DIR / "spinup.json"
 
 # After this many seconds without movement the walk counts as finished. The
 # treadmill stops itself when nobody is standing on it, so a short break to fix
@@ -368,7 +369,7 @@ def is_state_temp_name(name: str) -> bool:
     target, _, random_part = name[:-len(".tmp")].rpartition(".")
     if not target or not random_part:
         return False
-    if target in (TARGETS_PATH.name, SESSIONS_PATH.name, OPEN_SESSION_PATH.name):
+    if target in (TARGETS_PATH.name, SESSIONS_PATH.name, OPEN_SESSION_PATH.name, SPINUP_PATH.name):
         return True
     day, _, suffix = target.rpartition(".")
     if suffix != "json" or len(day) != 10:
@@ -423,6 +424,58 @@ def load_targets(defaults: dict) -> dict:
     except (ValueError, TypeError, AttributeError) as exc:
         error(f"cannot read {TARGETS_PATH}: {exc}")
         return defaults
+
+
+# ------------------------------------------------------------- spin-up
+
+# From a start to the belt moving, until a start has been measured: 3-4 s in
+# all 20 starts logged 2026-12-07..09 (timestamps to the second).
+SPINUP_DEFAULT_MS = 3600
+SPINUP_KEEP = 9
+
+
+class SpinUp:
+    """How long the treadmill counts down before the belt moves after a
+    start. It is the same every time (its own countdown, 3-4 s), so the panel
+    can show the wait as progress: the median of the last few starts."""
+
+    def __init__(self):
+        self.recent: list[int] = []
+        self.began: float | None = None
+        text = read_state(SPINUP_PATH)
+        if text is not None:
+            try:
+                self.recent = [int(ms) for ms in json.loads(text)["recent"]][-SPINUP_KEEP:]
+            except (ValueError, TypeError, KeyError) as exc:
+                error(f"cannot read {SPINUP_PATH}: {exc}")
+
+    def expected_ms(self) -> int:
+        if not self.recent:
+            return SPINUP_DEFAULT_MS
+        return sorted(self.recent)[len(self.recent) // 2]
+
+    def begin(self):
+        self.began = time.monotonic()
+        emit({"t": "spinup", "expect_ms": self.expected_ms()})
+
+    def moved(self):
+        """The belt moved: the first 0x04 status or moving reading after a
+        start, whichever comes first."""
+        if self.began is None:
+            return
+        ms = round((time.monotonic() - self.began) * 1000)
+        self.began = None
+        emit({"t": "spinup", "moved_ms": ms})
+        # A start that took far longer was held up by something else (a lost
+        # reply, a dropped link) and says nothing about the countdown.
+        if 1000 <= ms <= 8000:
+            self.recent = (self.recent + [ms])[-SPINUP_KEEP:]
+            LATEST.put(SPINUP_PATH, json.dumps({"recent": self.recent}))
+
+    def cancel(self):
+        if self.began is not None:
+            self.began = None
+            emit({"t": "spinup", "cancelled": True})
 
 
 # ------------------------------------------------------------- treadmill data
@@ -1266,6 +1319,7 @@ class Bridge:
         self.target_incline: float | None = None
         self.target_defaults: dict = {}
         self.targets_saved: dict | None = None
+        self.spinup = SpinUp()
         self.targets_task: asyncio.Task | None = None
         # While a start or a target loop drives the belt, readings are on
         # their way somewhere and say nothing about the walker's wishes.
@@ -1641,6 +1695,9 @@ class Bridge:
         """Start progress for the panel. The treadmill starts with a delay,
         confirms commands seconds later and accepts targets only once up to
         speed — without this the Start button looks like it did nothing."""
+        # A start that ends here never reaches a moving belt.
+        if name in ("failed", "error", "stopped", "paused"):
+            self.spinup.cancel()
         emit({"t": "phase", "phase": name, "text": text})
 
     # ---- receiving
@@ -1670,6 +1727,7 @@ class Bridge:
                 self.easing = None
             elif speed > 0:
                 self.slowing_since = None
+                self.spinup.moved()
         self.latest = sample
         self.adopt_targets(sample)
         self.track_session(applied)
@@ -1740,6 +1798,7 @@ class Bridge:
             self.end_ease()
             self.day.save()
         elif raw[:1] == b"\x04":
+            self.spinup.moved()
             # A start from the treadmill's own remote while ours was waiting
             # for the halt: it is under way already, only the targets are left.
             resumed = self.cancel_waiting_start() or self.belt_state == "paused"
@@ -1925,8 +1984,10 @@ class Bridge:
 
     async def start_belt(self):
         self.walker_seen = False
+        self.spinup.begin()
         self.phase("control", "taking control of the treadmill")
         if not await self.request_control():
+            self.spinup.cancel()
             self.phase("error", "the treadmill would not hand over control")
             return
         # A start on a paused belt is a resume: the belt moves again within
@@ -2095,6 +2156,8 @@ class Bridge:
             return
 
         # A stop or pause overrides a start that waits for the belt to halt.
+        if cmd in ("stop", "pause"):
+            self.spinup.cancel()
         if cmd in ("stop", "pause") and self.cancel_waiting_start():
             self.phase("stopped", "stopped" if cmd == "stop" else "paused")
         if not await self.request_control():
@@ -2227,6 +2290,7 @@ class Bridge:
             self.has_control = False
             self.cancel_ease_task(hard=True)
             self.easing = None
+            self.spinup.cancel()
             self.connected.clear()
             self.day.save()
             self.close_session()
