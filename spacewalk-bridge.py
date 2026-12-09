@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import json
+import math
 import os
 import signal
 import stat
@@ -114,8 +115,12 @@ SLOWDOWN_SECONDS = 9.5
 # EASE_AFTER_SILENCE seconds without a step the bridge eases the belt down on
 # its own, and the next step, or a start, brings it back.
 EASE_FLOOR = 1.0          # km/h, the slowest the belt runs; it resumes at this
-EASE_SECONDS = 4.0
-EASE_TICK = 0.5
+# The ramp goes down 0.1 km/h at a time, the treadmill's own resolution, and
+# eases in and out (a half cosine): gentle at first, steepest midway, gentle
+# again into the floor. Replies took 100-300 ms on 2026-12-09; one that never
+# came only delays the next step, it no longer makes the step bigger.
+EASE_SECONDS = 4.0        # a pause or stop: you asked, so it is quick
+EASE_AUTO_SECONDS = 7.0   # nobody walking: as long as the 15 s allow
 # Steps come about once a second; of ~17,000 gaps logged 2026-12-07..09 the
 # longer ones (4-5 s) were the first step after a start, which waits for a
 # walker anyway, so 6 s of silence means one has left. Eased by 10 s, the belt
@@ -1973,23 +1978,24 @@ class Bridge:
         return True
 
     async def ease_down(self, mode: str):
-        """Steps the speed down to EASE_FLOOR along a straight line in time,
-        so a slow reply makes the next step bigger, not the ramp longer. A
-        pause or stop goes out at the floor."""
+        """Steps the speed down to EASE_FLOOR by 0.1 km/h, the steps timed
+        along a half cosine over the ramp's length. A pause or stop goes out
+        at the floor."""
         try:
-            top = self.latest.get("speed", 0)
+            seconds = EASE_AUTO_SECONDS if mode == "auto" else EASE_SECONDS
+            top = round(self.latest.get("speed", 0), 1)
+            count = max(0, round((top - EASE_FLOOR) / 0.1))
             began = time.monotonic()
-            sent = top
-            while self.client and self.client.is_connected and self.running_belt:
-                done = min(1.0, (time.monotonic() - began) / EASE_SECONDS)
-                want = round(max(EASE_FLOOR, top - (top - EASE_FLOOR) * done), 1)
-                if sent - want >= 0.1 - 1e-6:
-                    await self.send_command(OP_SET_SPEED, round(want * 100).to_bytes(2, "little"),
-                                            timeout=2.0, quiet=True)
-                    sent = want
-                if done >= 1.0:
+            for step in range(1, count + 1):
+                # The half cosine v(t) = top - (top - floor)(1 - cos(pi t/T))/2,
+                # solved for the moment it reaches this step's speed.
+                at = began + seconds / math.pi * math.acos(1 - 2 * step / count)
+                await asyncio.sleep(max(0.0, at - time.monotonic()))
+                if not (self.client and self.client.is_connected and self.running_belt):
                     break
-                await asyncio.sleep(EASE_TICK)
+                want = max(EASE_FLOOR, round(top - 0.1 * step, 1))
+                await self.send_command(OP_SET_SPEED, round(want * 100).to_bytes(2, "little"),
+                                        timeout=1.0, quiet=True)
             if mode == "auto" or not self.running_belt:
                 return
             if await self.send_command(OP_STOP, bytes([0x02 if mode == "pause" else 0x01])):

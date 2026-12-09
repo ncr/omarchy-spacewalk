@@ -906,7 +906,7 @@ class EaseTests(ControlTestCase):
     does brings the set speed straight back."""
 
     def fast_ramp(self):
-        for name, value in [("EASE_SECONDS", 0.2), ("EASE_TICK", 0.02)]:
+        for name, value in [("EASE_SECONDS", 0.2), ("EASE_AUTO_SECONDS", 0.2)]:
             self.addCleanup(setattr, bridge, name, getattr(bridge, name))
             setattr(bridge, name, value)
 
@@ -928,7 +928,7 @@ class EaseTests(ControlTestCase):
         await asyncio.sleep(0.4)
         speeds = self.speeds_sent()
         self.assertEqual(speeds, sorted(speeds, reverse=True))
-        self.assertGreaterEqual(len(speeds), 3)       # steps, not one jump
+        self.assertEqual(speeds, [round(2.4 - 0.1 * i, 1) for i in range(15)])  # by 0.1
         self.assertEqual(speeds[-1], bridge.EASE_FLOOR)
         self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
 
@@ -985,6 +985,26 @@ class EaseTests(ControlTestCase):
         self.assertTrue(self.bridge.belt_slowing())
         await self.bridge.handle_line("start")
         self.assertEqual(self.phases()[-1], "waiting")
+
+    async def test_a_lost_reply_does_not_make_the_next_step_bigger(self):
+        self.fast_ramp()
+        answer = self.client.write_gatt_char
+        lost = []
+
+        async def flaky(uuid, data, response=True):
+            if data[0] == bridge.OP_SET_SPEED and not lost:
+                lost.append(data)
+                self.client.writes.append(bytes(data))
+                return  # no reply
+            await answer(uuid, data, response)
+        self.client.write_gatt_char = flaky
+        self.addCleanup(setattr, bridge, "EASE_SECONDS", 0.2)
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        await asyncio.sleep(1.6)
+        speeds = self.speeds_sent()
+        self.assertEqual([round(a - b, 1) for a, b in zip(speeds, speeds[1:])],
+                         [0.1] * (len(speeds) - 1))
 
     async def test_ramp_steps_without_reply_stay_out_of_the_panel(self):
         self.fast_ramp()
