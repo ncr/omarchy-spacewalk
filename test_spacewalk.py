@@ -960,13 +960,27 @@ class EaseTests(ControlTestCase):
         self.assertEqual(self.bridge.easing, "auto")
         await asyncio.sleep(0.4)
         self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
-        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())   # the treadmill stops itself
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())   # not before EASE_GIVE_UP
 
         self.reading(1.0)
         self.bridge.watch_walker({"steps": 1})
         await self.settle()
         self.assertIsNone(self.bridge.easing)
         self.assertEqual(self.speeds_sent()[-1], 2.5)
+
+    async def test_at_the_floor_the_belt_is_nudged_then_paused(self):
+        self.fast_ramp()
+        for name, value in [("EASE_NUDGE", 0.02), ("EASE_GIVE_UP", 0.5)]:
+            self.addCleanup(setattr, bridge, name, getattr(bridge, name))
+            setattr(bridge, name, value)
+        self.reading(2.5)
+        self.bridge.watch_walker({"steps": 1})
+        self.bridge.session_last_move = time.monotonic() - 0.1
+        self.bridge.begin_ease("auto")
+        await asyncio.sleep(0.8)
+        speeds = self.speeds_sent()
+        self.assertIn(1.1, speeds[15:])               # nudges after the ramp
+        self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
 
     async def test_a_belt_nobody_stepped_on_is_left_alone(self):
         self.reading(2.5)
