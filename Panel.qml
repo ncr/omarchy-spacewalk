@@ -92,16 +92,20 @@ Panel {
   property real lentGoalOpacity: 1
   property real countdownPeak: 1
   property int countdownSecondsLeft: 0
-  // Where the notches go: one per whole second of the expected wait.
+  // Where the notches go: one between each two numbers of the countdown.
   property var countdownTicks: []
+  property int countdownFrom: 3
 
   function lendBar() {
     if (!service) return
     giveBack.stop()
     var expect = Math.max(500, service.spinupExpectMs)
     var elapsed = Math.max(0, Date.now() - service.spinupAt)
+    // Counted down from the moment the belt moves, as the treadmill does:
+    // 3.6 s reads 3-2-1, the odd 0.6 s going to the first number.
+    countdownFrom = Math.max(1, Math.floor(expect / 1000))
     var ticks = []
-    for (var k = 1; k * 1000 < expect; k++) ticks.push(0.94 * k * 1000 / expect)
+    for (var k = 1; k < countdownFrom; k++) ticks.push(0.94 * (expect - k * 1000) / expect)
     countdownTicks = ticks
     countdown = barLent ? countdown : Math.min(0.94, 0.94 * elapsed / expect)
     countdownOpacity = 1
@@ -122,7 +126,7 @@ Panel {
   function tickSeconds() {
     if (!service || !service.spinupActive) return
     var left = service.spinupExpectMs - (Date.now() - service.spinupAt)
-    countdownSecondsLeft = Math.max(0, Math.ceil(left / 1000))
+    countdownSecondsLeft = Math.min(countdownFrom, Math.max(0, Math.ceil(left / 1000)))
   }
 
   Connections {
