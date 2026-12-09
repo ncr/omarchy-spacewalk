@@ -82,9 +82,10 @@ Panel {
   // After a start the treadmill counts down 3-4 s before the belt moves, the
   // same every time, and the bridge says how long it expects from the last
   // starts. For those seconds the goal bar shows the countdown: the goal fill
-  // dims, a second fill runs across in the expected time, notched at each
-  // second like the treadmill's own 3-2-1, and when the belt moves it tops
-  // out and pours back down into the goal fill. A belt later than expected
+  // fades out entirely (a dimmed one left a stub short of the track's end),
+  // a second fill runs across in the expected time, notched at each second
+  // like the treadmill's own 3-2-1, and when the belt moves it tops out and
+  // pours back down into the goal fill. A belt later than expected
   // never shows a full bar: the fill slows to a crawl short of the end.
   property bool barLent: false
   property real countdown: 0            // 0..1 of the bar's width
@@ -155,7 +156,7 @@ Panel {
     id: countUp
     property int firstDuration: 3600
     ParallelAnimation {
-      NumberAnimation { target: root; property: "lentGoalOpacity"; to: 0.22; duration: Style.duration(260); easing.type: Easing.OutCubic }
+      NumberAnimation { target: root; property: "lentGoalOpacity"; to: 0; duration: Style.duration(260); easing.type: Easing.OutCubic }
       NumberAnimation { target: root; property: "countdown"; to: 0.94; duration: countUp.firstDuration; easing.type: Easing.Linear }
     }
     NumberAnimation { target: root; property: "countdown"; to: 0.985; duration: 8000; easing.type: Easing.OutCubic }
@@ -602,7 +603,7 @@ Panel {
               Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
             }
 
-            // The start's countdown, over the dimmed goal fill.
+            // The start's countdown, in place of the goal fill.
             Rectangle {
               visible: root.barLent
               width: parent.width * root.countdown
@@ -623,7 +624,7 @@ Panel {
                 height: parent.height
                 color: Qt.rgba(Color.popups.background.r, Color.popups.background.g,
                                Color.popups.background.b, 1)
-                opacity: (1 - root.lentGoalOpacity) / 0.78
+                opacity: 1 - root.lentGoalOpacity
               }
             }
           }
