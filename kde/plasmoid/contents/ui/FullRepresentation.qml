@@ -182,7 +182,7 @@ Item {
 
     readonly property bool beltBusy: client
         && (client.commandPending
-            || ["sending", "control", "starting", "unconfirmed", "spinup", "setting"].indexOf(client.phaseName) !== -1)
+            || ["sending", "waiting", "control", "starting", "unconfirmed", "spinup", "setting"].indexOf(client.phaseName) !== -1)
     // Optimistic: the moment you press, the knob throws to where the belt is headed.
     readonly property bool switchOn: client
         ? (client.commandPending ? client.intendedWalking : client.walking) : false

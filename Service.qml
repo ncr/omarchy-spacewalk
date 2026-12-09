@@ -68,7 +68,7 @@ Item {
   // The start's steps, and since when one of them has been under way: a
   // resume the bridge kicks off itself, when you step back on the belt, has
   // no command from the panel to count from.
-  readonly property var busyPhases: ["sending", "control", "starting", "unconfirmed", "spinup", "setting"]
+  readonly property var busyPhases: ["sending", "waiting", "control", "starting", "unconfirmed", "spinup", "setting"]
   property real busySince: 0
   property bool wasBusy: false
   onPhaseNameChanged: {
@@ -252,6 +252,9 @@ Item {
         commandPending = false
         pendingWatchdog.stop()
       }
+      // A start that waits for a coasting belt to halt takes up to 10 s before
+      // it even goes out: each step the bridge reports keeps the knob thrown.
+      else if (commandPending && busyPhases.indexOf(phaseName) !== -1) pendingWatchdog.restart()
       // The belt-is-moving message clears itself — the rest stays, because it describes state.
       if (phaseName === "running") phaseClear.restart()
     } else if (msg.t === "history") {

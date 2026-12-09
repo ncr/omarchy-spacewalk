@@ -124,6 +124,7 @@ Panel {
     var text
     switch (name) {
       case "sending": text = "sending start"; break
+      case "waiting": text = "belt slowing down, restarting"; break
       case "control": text = "taking control"; break
       case "starting": text = "start sent, waiting"; break
       case "unconfirmed": text = "no reply, watching the belt"; break

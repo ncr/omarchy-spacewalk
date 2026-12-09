@@ -764,6 +764,135 @@ class LoopErrorTests(StateDirTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
         self.assertTrue(any("EOFError" in msg for msg in self.errors()), self.errors())
 
+class ControlClient:
+    """A connected treadmill that answers every control-point write with
+    success, the way the Spacewalk does once the belt has halted."""
+    is_connected = True
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.writes = []
+
+    async def write_gatt_char(self, uuid, data, response=True):
+        self.writes.append(bytes(data))
+        self.owner.on_control_reply(None, bytearray(
+            [bridge.RESPONSE_CODE, data[0], bridge.RESULT_SUCCESS]))
+
+    def opcodes(self):
+        return [w[0] for w in self.writes]
+
+
+class RestartWhileSlowingTests(StateDirTestCase, unittest.IsolatedAsyncioTestCase):
+    """The treadmill reports zero speed as soon as it starts slowing down and
+    drops a start sent before it reports the halt 7-8 s later. A start in
+    that window waits for the halt and goes out the moment it comes."""
+
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        self.addCleanup(setattr, bridge, "emit", bridge.emit)
+        bridge.emit = lambda obj, log=True: self.events.append(obj)
+        self.bridge = bridge.Bridge(None, None, 0)
+        self.client = ControlClient(self.bridge)
+        self.bridge.client = self.client
+        self.resumes = []
+
+        async def apply_targets(resume=False):
+            self.resumes.append(resume)
+        self.bridge.apply_targets = apply_targets
+
+    async def asyncTearDown(self):
+        if self.bridge.start_task:
+            self.bridge.start_task.cancel()
+        await settle()   # the targets file lands before the directory goes
+
+    def reading(self, kmh):
+        speed = round(kmh * 100).to_bytes(2, "little")
+        self.bridge.on_treadmill_data(None, bytearray(b"\x00\x00" + speed))
+
+    def phases(self):
+        return [e["phase"] for e in self.events if e["t"] == "phase"]
+
+    async def settle(self):
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await settle()
+
+    async def coasting(self):
+        self.reading(2.5)
+        self.reading(0.0)
+        self.assertTrue(self.bridge.belt_slowing())
+
+    async def test_start_while_coasting_goes_out_on_the_halt(self):
+        await self.coasting()
+        await self.bridge.handle_line("start 3.0 2")
+        await self.settle()
+        self.assertNotIn(bridge.OP_START, self.client.opcodes())
+        self.assertEqual(self.phases()[-1], "waiting")
+        self.assertEqual((self.bridge.target_speed, self.bridge.target_incline), (3.0, 2.0))
+
+        self.bridge.on_machine_status(None, bytearray(b"\x02\x02"))
+        await self.settle()
+        self.assertIn(bridge.OP_START, self.client.opcodes())
+        self.assertEqual(self.resumes, [True])   # the fast resume rhythm
+        self.assertNotIn("paused", self.phases())
+
+    async def test_pause_then_start_at_once(self):
+        self.reading(2.5)
+        await self.bridge.handle_line("pause")
+        await self.bridge.handle_line("start")
+        await self.settle()
+        self.assertEqual(self.client.opcodes().count(bridge.OP_START), 0)
+        self.bridge.on_machine_status(None, bytearray(b"\x02\x02"))
+        await self.settle()
+        self.assertEqual(self.client.opcodes().count(bridge.OP_START), 1)
+
+    async def test_second_start_while_waiting_sends_one_start(self):
+        await self.coasting()
+        await self.bridge.handle_line("start 2.5 0")
+        await self.bridge.handle_line("start 2.8 0")
+        self.bridge.on_machine_status(None, bytearray(b"\x02\x02"))
+        await self.settle()
+        self.assertEqual(self.client.opcodes().count(bridge.OP_START), 1)
+        self.assertEqual(self.bridge.target_speed, 2.8)
+
+    async def test_start_goes_out_when_no_halt_is_reported(self):
+        self.addCleanup(setattr, bridge, "SLOWDOWN_SECONDS", bridge.SLOWDOWN_SECONDS)
+        bridge.SLOWDOWN_SECONDS = 0.05
+        await self.coasting()
+        await self.bridge.handle_line("start")
+        await asyncio.sleep(0.1)
+        await self.settle()
+        self.assertIn(bridge.OP_START, self.client.opcodes())
+
+    async def test_safety_key_cancels_the_waiting_start(self):
+        await self.coasting()
+        await self.bridge.handle_line("start")
+        self.bridge.on_machine_status(None, bytearray(b"\x03"))
+        await self.settle()
+        self.assertNotIn(bridge.OP_START, self.client.opcodes())
+        self.assertEqual(self.phases()[-1], "stopped")
+
+    async def test_stop_cancels_the_waiting_start(self):
+        await self.coasting()
+        await self.bridge.handle_line("start")
+        await self.bridge.handle_line("stop")
+        self.bridge.on_machine_status(None, bytearray(b"\x02\x01"))
+        await self.settle()
+        self.assertNotIn(bridge.OP_START, self.client.opcodes())
+
+    async def test_start_on_a_halted_belt_goes_out_at_once(self):
+        self.reading(0.0)
+        await self.bridge.handle_line("start")
+        self.assertIn(bridge.OP_START, self.client.opcodes())
+        self.assertNotIn("waiting", self.phases())
+
+    async def test_belt_moving_again_ends_the_slowdown(self):
+        await self.coasting()
+        self.reading(1.0)
+        self.assertFalse(self.bridge.belt_slowing())
+
+
 class LogCapTests(StateDirTestCase):
     def setUp(self):
         super().setUp()

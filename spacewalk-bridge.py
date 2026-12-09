@@ -93,6 +93,18 @@ TARGETS_PATH = STATE_DIR / "targets.json"
 # something at the desk should not split a walk into two sessions.
 SESSION_IDLE_GAP = 90
 
+# The treadmill reports zero speed the moment it begins to slow down, whether
+# on a pause or stop command or by itself when nobody walks, but the belt
+# coasts on and the pause or stop (machine status 0x02) comes 7-8 s later, in
+# every one of 20 slowdowns logged 2026-12-07..09. A start sent in between is
+# dropped without a reply (2026-12-08 09:54:41): the bridge then waited out the
+# timeouts and gave up with "the belt did not start". A start in that window
+# now waits for the status and goes out the moment it arrives; past this many
+# seconds without one it goes out anyway. Kept short, because a stop from the
+# treadmill's remote sends no status at all (2026-12-09 08:58:52), and a start
+# 8 s after it was taken at once.
+SLOWDOWN_SECONDS = 9.5
+
 # bridge.log gets about one line a second while the treadmill is connected and
 # nothing else trims it (70 MB by 2026-09-18). Past this size it becomes
 # bridge.log.1, replacing the previous one, so both never exceed twice the cap.
@@ -1235,10 +1247,30 @@ class Bridge:
         # a command or the safety key. The treadmill tells one from the other
         # in the machine status; the panel shows it and offers to resume.
         self.belt_state = "stopped"
+        # Since when the belt has been coasting to a halt (see SLOWDOWN_SECONDS),
+        # set while the treadmill reports zero speed but not yet the pause or
+        # stop; `halted` is set when that status comes.
+        self.slowing_since: float | None = None
+        self.halted = asyncio.Event()
+        self.start_task: asyncio.Task | None = None
+        self.waiting_for_halt = False
 
     @property
     def running_belt(self) -> bool:
         return self.latest.get("speed", 0) > 0
+
+    def begin_slowdown(self):
+        if self.slowing_since is None:
+            self.slowing_since = time.monotonic()
+            self.halted.clear()
+
+    def end_slowdown(self):
+        self.slowing_since = None
+        self.halted.set()
+
+    def belt_slowing(self) -> bool:
+        return (self.slowing_since is not None
+                and time.monotonic() - self.slowing_since < SLOWDOWN_SECONDS)
 
     # ---- heart rate
 
@@ -1557,7 +1589,7 @@ class Bridge:
         self.hold_until = time.monotonic() + seconds
 
     def phase(self, name: str, text: str):
-        self.busy_phase = name in ("control", "starting", "unconfirmed", "spinup", "setting")
+        self.busy_phase = name in ("waiting", "control", "starting", "unconfirmed", "spinup", "setting")
         """Start progress for the panel. The treadmill starts with a delay,
         confirms commands seconds later and accepts targets only once up to
         speed — without this the Start button looks like it did nothing."""
@@ -1580,6 +1612,12 @@ class Bridge:
         if steps is not None:
             sample["steps"] = steps
         applied = self.day.update(sample) or {}
+        speed = sample.get("speed")
+        if speed is not None:
+            if speed <= 0 < self.latest.get("speed", 0):
+                self.begin_slowdown()
+            elif speed > 0:
+                self.slowing_since = None
         self.latest = sample
         self.adopt_targets(sample)
         self.track_session(applied)
@@ -1630,15 +1668,27 @@ class Bridge:
             paused = len(raw) > 1 and raw[1] == 0x02
             self.belt_state = "paused" if paused else "stopped"
             emit({"t": "belt", "state": self.belt_state})
-            self.phase("paused" if paused else "stopped",
-                       "paused — you stepped off the belt" if paused else "stopped")
+            # A start waiting for this status goes out now, and its progress,
+            # not the pause, is what the panel should show.
+            if not self.start_waiting():
+                self.phase("paused" if paused else "stopped",
+                           "paused — you stepped off the belt" if paused else "stopped")
+            self.end_slowdown()
             self.day.save()
         elif raw[:1] == b"\x03":  # safety key
             self.belt_state = "stopped"
             emit({"t": "belt", "state": self.belt_state})
+            # Pulling the key is a deliberate stop: a start waiting for the
+            # belt to halt must not undo it.
+            if self.cancel_waiting_start():
+                self.phase("stopped", "stopped by the safety key")
+            self.end_slowdown()
             self.day.save()
         elif raw[:1] == b"\x04":
-            resumed = self.belt_state == "paused"
+            # A start from the treadmill's own remote while ours was waiting
+            # for the halt: it is under way already, only the targets are left.
+            resumed = self.cancel_waiting_start() or self.belt_state == "paused"
+            self.end_slowdown()
             self.belt_state = "running"
             emit({"t": "belt", "state": self.belt_state})
             # Stepping back on the belt resumes it, but at the treadmill's own
@@ -1762,6 +1812,56 @@ class Bridge:
         self.has_control = await self.send_command(OP_REQUEST_CONTROL)
         return self.has_control
 
+    def start_waiting(self) -> bool:
+        """A start is held back until the belt halts (not one under way)."""
+        return self.waiting_for_halt and self.start_task is not None and not self.start_task.done()
+
+    def cancel_waiting_start(self) -> bool:
+        if not self.start_waiting():
+            return False
+        self.start_task.cancel()
+        self.start_task = None
+        self.waiting_for_halt = False
+        return True
+
+    def start_after_slowdown(self):
+        """A start while the belt coasts to a halt: the treadmill would drop
+        it, so it waits for the halt and goes out the moment the treadmill
+        reports it. Another start meanwhile only updates the targets."""
+        if self.start_waiting():
+            return
+        self.phase("waiting", "the belt is still slowing down, starting again the moment it halts")
+        self.waiting_for_halt = True
+        self.start_task = asyncio.create_task(self.start_when_halted())
+
+    async def start_when_halted(self):
+        left = SLOWDOWN_SECONDS - (time.monotonic() - (self.slowing_since or 0.0))
+        try:
+            await asyncio.wait_for(self.halted.wait(), max(left, 0.0))
+        except asyncio.TimeoutError:
+            pass  # no status this time; the window is over, so try anyway
+        self.waiting_for_halt = False
+        try:
+            await self.start_belt()
+        except Exception as exc:  # a task's exception would go unreported
+            error(f"start failed: {exc}")
+
+    async def start_belt(self):
+        self.phase("control", "taking control of the treadmill")
+        if not await self.request_control():
+            self.phase("error", "the treadmill would not hand over control")
+            return
+        # A start on a paused belt is a resume: the belt moves again within
+        # a second or two, so the targets go out on the fast rhythm.
+        resuming = self.belt_state == "paused"
+        self.phase("starting", "sent start, waiting for the reply")
+        # No confirmation does not mean the belt did not start — sometimes
+        # the reply gets lost while the treadmill starts anyway. Targets go
+        # out either way; apply_targets bails out when the belt stands.
+        if not await self.send_command(OP_START):
+            self.phase("unconfirmed", "no reply, checking whether the belt moved")
+        self.kick_targets(resume=resuming)
+
     async def handle_line(self, line: str):
         parts = line.strip().split()
         if not parts:
@@ -1781,16 +1881,6 @@ class Bridge:
             return
 
         if cmd == "start":
-            self.phase("control", "taking control of the treadmill")
-        if not await self.request_control():
-            if cmd == "start":
-                self.phase("error", "the treadmill would not hand over control")
-            return
-
-        if cmd == "start":
-            # A start on a paused belt is a resume: the belt moves again within
-            # a second or two, so the targets go out on the fast rhythm.
-            resuming = self.belt_state == "paused"
             # Starting/resuming is not a counter reset. Keep the last credited
             # reading; update() detects the treadmill's actual reset to zero.
             if args:
@@ -1798,19 +1888,28 @@ class Bridge:
             if len(args) > 1:
                 self.target_incline = float(args[1])
             self.publish_targets()
-            self.phase("starting", "sent start, waiting for the reply")
-            # No confirmation does not mean the belt did not start — sometimes
-            # the reply gets lost while the treadmill starts anyway. Targets go
-            # out either way; apply_targets bails out when the belt stands.
-            if not await self.send_command(OP_START):
-                self.phase("unconfirmed", "no reply, checking whether the belt moved")
-            self.kick_targets(resume=resuming)
-        elif cmd == "stop":
+            if self.belt_slowing():
+                self.start_after_slowdown()
+            else:
+                await self.start_belt()
+            return
+
+        # A stop or pause overrides a start that waits for the belt to halt.
+        if cmd in ("stop", "pause") and self.cancel_waiting_start():
+            self.phase("stopped", "stopped" if cmd == "stop" else "paused")
+        if not await self.request_control():
+            return
+
+        if cmd == "stop":
             if await self.send_command(OP_STOP, bytes([0x01])):
+                if self.running_belt:
+                    self.begin_slowdown()
                 self.day.save()
                 self.phase("stopped", "stopped")
         elif cmd == "pause":
             if await self.send_command(OP_STOP, bytes([0x02])):
+                if self.running_belt:
+                    self.begin_slowdown()
                 self.day.save()
                 self.phase("stopped", "paused")
         elif cmd == "speed" and args:
