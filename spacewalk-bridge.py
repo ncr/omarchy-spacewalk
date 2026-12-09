@@ -1989,6 +1989,11 @@ class Bridge:
         along a half cosine over the ramp's length. A pause or stop goes out
         at the floor."""
         try:
+            # Control does not survive a reconnect, and nothing else may have
+            # asked for it since: on 2026-12-09 09:58 every ramp step after a
+            # bridge restart came back "no control".
+            if not await self.request_control():
+                return
             seconds = EASE_AUTO_SECONDS if mode == "auto" else EASE_SECONDS
             top = round(self.latest.get("speed", 0), 1)
             count = max(0, round((top - EASE_FLOOR) / 0.1))
@@ -2041,6 +2046,8 @@ class Bridge:
         target loop then checks it and sets the incline."""
         try:
             self.hold_targets()
+            if not await self.request_control():
+                return
             if self.target_speed is not None and self.running_belt:
                 self.phase("setting", f"setting {self.target_speed:.1f} km/h")
                 await self.send_command(OP_SET_SPEED,

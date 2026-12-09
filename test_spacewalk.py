@@ -982,6 +982,15 @@ class EaseTests(ControlTestCase):
         self.assertIn(1.1, speeds[15:])               # nudges after the ramp
         self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
 
+    async def test_ease_after_a_reconnect_takes_control_first(self):
+        self.fast_ramp()
+        self.reading(2.5)
+        self.bridge.has_control = False
+        self.bridge.begin_ease("pause")
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.client.opcodes()[0], bridge.OP_REQUEST_CONTROL)
+        self.assertIn(bridge.OP_SET_SPEED, self.client.opcodes())
+
     async def test_a_belt_nobody_stepped_on_is_left_alone(self):
         self.reading(2.5)
         self.bridge.session_last_move = time.monotonic() - 60
