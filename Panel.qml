@@ -69,9 +69,107 @@ Panel {
 
   // The same line for today and for the previewed day — hiding it on a grid
   // cell click shortened the panel and everything below it jumped.
-  readonly property string caption: showingToday
-    ? Model.goalCaption(steps, goal, stepsPerMinute, clockNow)
-    : Model.pastDayCaption(steps, goal)
+  readonly property string caption: barLent
+    ? (service && service.spinupActive
+       ? (countdownSecondsLeft > 0 ? "belt starts in " + countdownSecondsLeft + " s" : "belt starts any moment")
+       : "belt under way")
+    : showingToday
+      ? Model.goalCaption(steps, goal, stepsPerMinute, clockNow)
+      : Model.pastDayCaption(steps, goal)
+
+  // ---- the goal bar, lent to the start
+  //
+  // After a start the treadmill counts down 3-4 s before the belt moves, the
+  // same every time, and the bridge says how long it expects from the last
+  // starts. For those seconds the goal bar shows the countdown: the goal fill
+  // dims, a second fill runs across in the expected time, notched at each
+  // second like the treadmill's own 3-2-1, and when the belt moves it tops
+  // out and pours back down into the goal fill. A belt later than expected
+  // never shows a full bar: the fill slows to a crawl short of the end.
+  property bool barLent: false
+  property real countdown: 0            // 0..1 of the bar's width
+  property real countdownOpacity: 1
+  property real lentGoalOpacity: 1
+  property real countdownPeak: 1
+  property int countdownSecondsLeft: 0
+  // Where the notches go: one per whole second of the expected wait.
+  property var countdownTicks: []
+
+  function lendBar() {
+    if (!service) return
+    giveBack.stop()
+    var expect = Math.max(500, service.spinupExpectMs)
+    var elapsed = Math.max(0, Date.now() - service.spinupAt)
+    var ticks = []
+    for (var k = 1; k * 1000 < expect; k++) ticks.push(0.94 * k * 1000 / expect)
+    countdownTicks = ticks
+    countdown = barLent ? countdown : Math.min(0.94, 0.94 * elapsed / expect)
+    countdownOpacity = 1
+    barLent = true
+    countUp.firstDuration = Math.max(1, expect - elapsed)
+    countUp.restart()
+    tickSeconds()
+  }
+
+  function returnBar(moved) {
+    if (!barLent) return
+    countUp.stop()
+    countdownPeak = moved ? 1 : countdown
+    giveBack.moved = moved
+    giveBack.restart()
+  }
+
+  function tickSeconds() {
+    if (!service || !service.spinupActive) return
+    var left = service.spinupExpectMs - (Date.now() - service.spinupAt)
+    countdownSecondsLeft = Math.max(0, Math.ceil(left / 1000))
+  }
+
+  Connections {
+    target: root.service
+    ignoreUnknownSignals: true
+    function onSpinupActiveChanged() { if (root.service.spinupActive) root.lendBar() }
+    function onSpinupMoved() { root.returnBar(true) }
+    function onSpinupCancelled() { root.returnBar(false) }
+  }
+
+  Timer {
+    running: root.barLent && root.service !== null && root.service.spinupActive
+    interval: 100
+    repeat: true
+    onTriggered: root.tickSeconds()
+  }
+
+  // The run across is linear: it stands for time, and the notches pass at
+  // even beats. The last stretch is held back for the belt itself.
+  SequentialAnimation {
+    id: countUp
+    property int firstDuration: 3600
+    ParallelAnimation {
+      NumberAnimation { target: root; property: "lentGoalOpacity"; to: 0.22; duration: Style.duration(260); easing.type: Easing.OutCubic }
+      NumberAnimation { target: root; property: "countdown"; to: 0.94; duration: countUp.firstDuration; easing.type: Easing.Linear }
+    }
+    NumberAnimation { target: root; property: "countdown"; to: 0.985; duration: 8000; easing.type: Easing.OutCubic }
+  }
+
+  // The belt moved: the fill snaps to the end, holds a beat, then settles
+  // back to the goal while the goal fill comes up under it. A start that
+  // never got there skips the snap.
+  SequentialAnimation {
+    id: giveBack
+    property bool moved: true
+    NumberAnimation { target: root; property: "countdown"; to: root.countdownPeak; duration: Style.duration(giveBack.moved ? 200 : 0); easing.type: Easing.OutCubic }
+    PauseAnimation { duration: Style.duration(giveBack.moved ? 220 : 0) }
+    ParallelAnimation {
+      NumberAnimation { target: root; property: "countdown"; to: Math.min(1, root.progress); duration: Style.duration(760); easing.type: Easing.InOutCubic }
+      NumberAnimation { target: root; property: "lentGoalOpacity"; to: 1; duration: Style.duration(760); easing.type: Easing.InOutSine }
+      SequentialAnimation {
+        PauseAnimation { duration: Style.duration(380) }
+        NumberAnimation { target: root; property: "countdownOpacity"; to: 0; duration: Style.duration(380); easing.type: Easing.InOutSine }
+      }
+    }
+    ScriptAction { script: { root.barLent = false; root.countdown = 0 } }
+  }
 
   // Trouble is described matter-of-factly; only when all is well does the
   // carousel run in this line (following omaphones).
@@ -121,6 +219,7 @@ Panel {
     if (name === "partial")
       return "stuck at " + Number(service.speed).toFixed(1) + " of " + Number(service.targetSpeed).toFixed(1) + " km/h"
     if (!beltBusy) return ""
+    if (service.spinupActive) return "starting the belt"
     var text
     switch (name) {
       case "sending": text = "sending start"; break
@@ -428,7 +527,8 @@ Panel {
                 // stops when the belt reaches the new state.
                 opacity: 1.0
                 SequentialAnimation on opacity {
-                  running: root.service && root.service.commandPending
+                  // The goal bar shows the countdown instead.
+                  running: root.service && root.service.commandPending && !root.barLent
                   loops: Animation.Infinite
                   alwaysRunToEnd: true
                   NumberAnimation { to: 0.35; duration: 450; easing.type: Easing.InOutSine }
@@ -486,10 +586,36 @@ Panel {
               height: parent.height
               radius: parent.radius
               color: root.progress >= 1 ? (root.bar ? root.bar.urgent : Color.urgent) : root.fg
+              opacity: root.lentGoalOpacity
               // Short, because while moving the cursor across the grid the bar
               // gets a new value every few tens of milliseconds and a longer
               // animation turns into floating.
               Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+            }
+
+            // The start's countdown, over the dimmed goal fill.
+            Rectangle {
+              visible: root.barLent
+              width: parent.width * root.countdown
+              height: parent.height
+              radius: parent.radius
+              color: root.fg
+              opacity: root.countdownOpacity
+            }
+
+            // A notch at each second, cut in the panel's own colour, so the
+            // run reads as 3-2-1. They come and go with the dimming.
+            Repeater {
+              model: root.barLent ? root.countdownTicks : []
+              Rectangle {
+                required property var modelData
+                x: Math.round(parent.width * modelData) - 1
+                width: 2
+                height: parent.height
+                color: Qt.rgba(Color.popups.background.r, Color.popups.background.g,
+                               Color.popups.background.b, 1)
+                opacity: (1 - root.lentGoalOpacity) / 0.78
+              }
             }
           }
 

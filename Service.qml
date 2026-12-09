@@ -70,6 +70,15 @@ Item {
   // no command from the panel to count from.
   readonly property var busyPhases: ["sending", "waiting", "control", "starting", "unconfirmed", "spinup", "setting"]
   property real busySince: 0
+  // The treadmill's own countdown from a start to a moving belt (3-4 s, the
+  // same every time): the bridge announces how long it expects it to take,
+  // from the last starts, and says when the belt moved. The panel lends its
+  // goal bar to it meanwhile.
+  property bool spinupActive: false
+  property real spinupAt: 0
+  property int spinupExpectMs: 3600
+  signal spinupMoved()
+  signal spinupCancelled()
   property bool wasBusy: false
   onPhaseNameChanged: {
     var busy = busyPhases.indexOf(phaseName) !== -1
@@ -242,7 +251,10 @@ Item {
     }
     if (msg.t === "status") {
       linkState = msg.state
-      if (msg.state !== "connected") { walking = false; commandPending = false; pendingWatchdog.stop() }
+      if (msg.state !== "connected") {
+        walking = false; commandPending = false; pendingWatchdog.stop()
+        if (spinupActive) { spinupActive = false; spinupCancelled() }
+      }
     } else if (msg.t === "error") {
       lastError = msg.msg || ""
     } else if (msg.t === "phase") {
@@ -259,6 +271,16 @@ Item {
       else if (commandPending && busyPhases.indexOf(phaseName) !== -1) pendingWatchdog.restart()
       // The belt-is-moving message clears itself — the rest stays, because it describes state.
       if (phaseName === "running") phaseClear.restart()
+    } else if (msg.t === "spinup") {
+      if (msg.expect_ms !== undefined) {
+        spinupExpectMs = msg.expect_ms
+        spinupAt = Date.now()
+        spinupActive = true
+      } else if (spinupActive) {
+        spinupActive = false
+        if (msg.moved_ms !== undefined) spinupMoved()
+        else spinupCancelled()
+      }
     } else if (msg.t === "history") {
       history = msg.days || ({})
     } else if (msg.t === "belt") {
@@ -381,6 +403,24 @@ Item {
     function close(): void { if (root.shell) root.shell.hide("io.github.ncr.spacewalk") }
     function toggle(): void { if (root.shell) root.shell.toggle("io.github.ncr.spacewalk") }
     function panelRect(): string { return root.panelRect }
+
+    // The start's countdown in the panel, without the belt: the bar runs as
+    // if a start had gone out and the belt moves after `movedMs`. For looking
+    // at the animation (tools/countdown-film); the treadmill is not touched.
+    function rehearseCountdown(movedMs: int): string {
+      if (root.spinupActive) return "a start is under way"
+      root.spinupExpectMs = root.spinupExpectMs > 0 ? root.spinupExpectMs : 3600
+      root.spinupAt = Date.now()
+      root.spinupActive = true
+      rehearsal.interval = Math.max(100, movedMs)
+      rehearsal.restart()
+      return "ok"
+    }
+  }
+
+  Timer {
+    id: rehearsal
+    onTriggered: if (root.spinupActive) { root.spinupActive = false; root.spinupMoved() }
   }
 
   Process {
