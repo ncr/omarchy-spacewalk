@@ -87,7 +87,9 @@ BarWidget {
     // Walker plus number, no margins — the width of the open-panel line.
     readonly property real contentWidth: icon.implicitWidth + Style.space(6) + number.implicitWidth
 
-    Text {
+    // Counts like an odometer: a step rolls the last digit up, and a right
+    // click rolls the number over to the steps left.
+    RollText {
       id: number
       anchors.centerIn: parent
       anchors.horizontalCenterOffset: button.glyphSlot
@@ -96,9 +98,9 @@ BarWidget {
       anchors.verticalCenterOffset: 1
       text: Model.formatSteps(root.showRemaining ? root.stepsRemaining : root.steps)
       color: root.bar ? root.bar.barForeground : Color.foreground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.body
-      renderType: Text.NativeRendering
+      fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+      fontSize: Style.font.body
+      nativeText: true
       opacity: root.service && root.service.connected ? 1.0 : 0.45
     }
 
@@ -111,7 +113,7 @@ BarWidget {
       color: number.color
       // Same size as the digits: the walker is to fit within the font height,
       // not stick out above the line.
-      font.family: number.font.family
+      font.family: number.fontFamily
       font.pixelSize: Style.font.body
       renderType: Text.NativeRendering
       opacity: number.opacity

@@ -565,16 +565,17 @@ Panel {
         // Full width with centering inside it: with plain centering the label
         // changed width along with the number and twitched while moving the
         // cursor across the grid — and here it changes with every cell.
-        Text {
+        Item {
           width: parent.width
           height: Math.round(52 * 1.25)
-          horizontalAlignment: Text.AlignHCenter
-          verticalAlignment: Text.AlignVCenter
-          text: Model.formatSteps(root.steps)
-          color: root.fg
-          font.family: root.family
-          font.pixelSize: 52
-          font.bold: true
+          RollText {
+            anchors.centerIn: parent
+            text: Model.formatSteps(root.steps)
+            color: root.fg
+            fontFamily: root.family
+            fontSize: 52
+            bold: true
+          }
         }
 
         // ---- progress bar + when it ends
@@ -668,29 +669,30 @@ Panel {
             Math.max(0, (width - spacing * 2) / 3)
 
           Repeater {
-            model: [
-              { label: "calories", value: root.shownKcal + " kcal" },
-              { label: "time", value: Model.formatDuration(root.shownElapsed) },
-              { label: "distance", value: Model.formatDistance(root.shownDistance) }
-            ]
+            // A fixed model with the values looked up: a model built from the
+            // values would rebuild the three cells on every step, and a
+            // rebuilt number cannot roll.
+            model: ["calories", "time", "distance"]
             Column {
-              required property var modelData
+              id: stat
+              required property string modelData
+              readonly property string value: modelData === "calories" ? root.shownKcal + " kcal"
+                : modelData === "time" ? Model.formatDuration(root.shownElapsed)
+                : Model.formatDistance(root.shownDistance)
               width: statsRow.cellWidth
               spacing: Style.space(2)
-              Text {
-                width: parent.width
-                horizontalAlignment: Text.AlignHCenter
-                elide: Text.ElideRight
-                text: modelData.value
+              RollText {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: stat.value
                 color: root.fg
-                font.family: root.family
-                font.pixelSize: Style.font.subtitle
+                fontFamily: root.family
+                fontSize: Style.font.subtitle
               }
               Text {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 elide: Text.ElideRight
-                text: modelData.label
+                text: stat.modelData
                 color: root.fg
                 opacity: 0.55
                 font.family: root.family
@@ -851,20 +853,19 @@ Panel {
           spacing: Style.space(10)
 
           Repeater {
-            model: [
-              // Fixed labels: "speed after start" did not fit in the tile and
-              // stretched both. That the value is still waiting for a start shows
-              // in the dimming and in the tooltip.
-              { kind: "speed", label: "speed",
-                value: root.shownSpeed.toFixed(1) + " km/h" },
-              { kind: "incline", label: "incline",
-                // The treadmill reports incline in percent (0–9%), so the
-                // percent sign belongs to the value, not the label.
-                value: String(Math.round(root.shownIncline)) + "%" }
-            ]
+            // Fixed labels: "speed after start" did not fit in the tile and
+            // stretched both. That the value is still waiting for a start shows
+            // in the dimming and in the tooltip. The model is fixed too, with
+            // the values looked up, so the numbers roll and are not rebuilt.
+            model: ["speed", "incline"]
 
             Rectangle {
-              required property var modelData
+              id: tile
+              required property string modelData
+              // The treadmill reports incline in percent (0–9%), so the
+              // percent sign belongs to the value, not the label.
+              readonly property string value: modelData === "speed" ? root.shownSpeed.toFixed(1) + " km/h"
+                                                                    : String(Math.round(root.shownIncline)) + "%"
               width: Math.round((column.width - Style.space(42)) / 2)
               height: tileRow.implicitHeight + Style.space(10)
               radius: Style.space(8)
@@ -878,29 +879,29 @@ Panel {
                 PanelActionButton {
                   anchors.verticalCenter: parent.verticalCenter
                   iconText: "−"
-                  tooltipText: (modelData.kind === "speed" ? "0.5 km/h slower" : "lower the incline")
+                  tooltipText: (tile.modelData === "speed" ? "0.5 km/h slower" : "lower the incline")
                                + (root.service && root.service.walking ? "" : " — set once it starts")
                   foreground: root.fg
                   enabled: root.service !== null
-                  onClicked: modelData.kind === "speed" ? root.bumpSpeed(-0.5) : root.bumpIncline(-1)
+                  onClicked: tile.modelData === "speed" ? root.bumpSpeed(-0.5) : root.bumpIncline(-1)
                 }
 
                 Column {
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(1)
 
-                  Text {
+                  RollText {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: modelData.value
+                    text: tile.value
                     color: root.fg
                     opacity: root.service && root.service.walking ? 1.0 : 0.7
-                    font.family: root.family
-                    font.pixelSize: Style.font.subtitle
+                    fontFamily: root.family
+                    fontSize: Style.font.subtitle
                   }
 
                   Text {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: modelData.label
+                    text: tile.modelData
                     color: root.fg
                     opacity: 0.5
                     font.family: root.family
@@ -916,11 +917,11 @@ Panel {
                 PanelActionButton {
                   anchors.verticalCenter: parent.verticalCenter
                   iconText: "+"
-                  tooltipText: (modelData.kind === "speed" ? "0.5 km/h faster" : "raise the incline")
+                  tooltipText: (tile.modelData === "speed" ? "0.5 km/h faster" : "raise the incline")
                                + (root.service && root.service.walking ? "" : " — set once it starts")
                   foreground: root.fg
                   enabled: root.service !== null
-                  onClicked: modelData.kind === "speed" ? root.bumpSpeed(0.5) : root.bumpIncline(1)
+                  onClicked: tile.modelData === "speed" ? root.bumpSpeed(0.5) : root.bumpIncline(1)
                 }
               }
             }
