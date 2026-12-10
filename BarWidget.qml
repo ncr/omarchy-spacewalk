@@ -87,8 +87,8 @@ BarWidget {
     // Walker plus number, no margins — the width of the open-panel line.
     readonly property real contentWidth: icon.implicitWidth + Style.space(6) + number.implicitWidth
 
-    // Counts like an odometer: a step rolls the last digit up, and a right
-    // click rolls the number over to the steps left.
+    // On the bar a changed digit only fades into the new one, in place: the
+    // number ticks all day beside the work, so nothing moves. The panel rolls.
     RollText {
       id: number
       anchors.centerIn: parent
@@ -101,6 +101,7 @@ BarWidget {
       fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
       fontSize: Style.font.body
       nativeText: true
+      travel: 0
       opacity: root.service && root.service.connected ? 1.0 : 0.45
     }
 

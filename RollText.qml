@@ -21,6 +21,10 @@ Row {
   property bool bold: false
   // Native rendering at rest, as the bar's labels have it.
   property bool nativeText: false
+  // How far a changing digit travels, as a share of its height. 1 is the full
+  // roll. 0 keeps it in place and the old digit only fades into the new one:
+  // for the bar, where a number that ticks all day must not pull the eye.
+  property real travel: 1
 
   readonly property int rollMs: 205
   readonly property int staggerMs: 17
@@ -77,7 +81,7 @@ Row {
 
         width: current === "" ? 0 : metrics.advanceWidth(current)
         height: Math.ceil(metrics.height)
-        clip: arrived < 1
+        clip: arrived < 1 && root.travel > 0
         Behavior on width { NumberAnimation { duration: Style.duration(145); easing.type: Easing.OutCubic } }
 
         Component.onCompleted: current = root.place(root.head, index)
@@ -102,7 +106,7 @@ Row {
 
         Text {
           visible: cell.arrived < 1
-          y: -cell.direction * cell.arrived * cell.height
+          y: -cell.direction * cell.arrived * cell.height * root.travel
           opacity: 1 - cell.arrived
           textFormat: Text.PlainText
           text: cell.previous
@@ -112,7 +116,8 @@ Row {
           font.bold: root.bold
         }
         Text {
-          y: cell.direction * (1 - cell.arrived) * cell.height
+          y: cell.direction * (1 - cell.arrived) * cell.height * root.travel
+          opacity: root.travel < 1 ? cell.arrived : 1
           textFormat: Text.PlainText
           text: cell.current
           color: root.color
