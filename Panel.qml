@@ -22,12 +22,15 @@ Panel {
   // The cell under the cursor swaps the numbers up top to that day; leaving the
   // grid goes back to today. No clicking — peeking at history is a mouse motion,
   // not a choice you would have to undo.
+  // The outline and the date keep up with the cursor; the numbers wait for it to
+  // settle, or a sweep across the grid would set them rolling many times a second.
   readonly property string selectedDay: hoveredDay ? hoveredDay.key : ""
+  readonly property string settledDay: hoverSettle.settled ? hoverSettle.settled.key : ""
   readonly property string todayKey: service && service.today !== "" ? service.today : Model.dayKey(new Date())
-  readonly property bool showingToday: selectedDay === "" || selectedDay === todayKey
+  readonly property bool showingToday: settledDay === "" || settledDay === todayKey
   readonly property var selectedRecord: {
     if (showingToday || !service || !service.history) return null
-    return service.history[selectedDay] || { steps: 0, distance_m: 0, kcal: 0, elapsed_s: 0 }
+    return service.history[settledDay] || { steps: 0, distance_m: 0, kcal: 0, elapsed_s: 0 }
   }
 
   readonly property int steps: selectedRecord ? selectedRecord.steps : (service ? service.daySteps : 0)
@@ -369,6 +372,11 @@ Panel {
     : false
 
   property var hoveredDay: null
+  HoverSettle {
+    id: hoverSettle
+    target: root.hoveredDay
+    pitch: Style.space(13) + Style.space(3)
+  }
   // Only the day under the cursor. The average sits below the grid and repeating
   // it here showed the same number twice. The header row takes its height from
   // the label on the left, so an empty caption collapses nothing.
@@ -598,9 +606,8 @@ Panel {
               radius: parent.radius
               color: root.progress >= 1 ? (root.bar ? root.bar.urgent : Color.urgent) : root.fg
               opacity: root.lentGoalOpacity
-              // Short, because while moving the cursor across the grid the bar
-              // gets a new value every few tens of milliseconds and a longer
-              // animation turns into floating.
+              // Short: it runs together with the rolling digits whenever the
+              // previewed day changes, and a longer one turns into floating.
               Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
             }
 
@@ -641,8 +648,8 @@ Panel {
             color: root.fg
             opacity: 0.7
             // The countdown's lines dip out and back in, the numbers too, so
-            // each second lands as a beat. Off otherwise: hovering the grid
-            // swaps this line many times a second.
+            // each second lands as a beat. Off otherwise: previewing
+            // days swaps this line too, and it should keep up with the numbers.
             Behavior on text {
               enabled: root.captionBeats
               SequentialAnimation {
@@ -808,8 +815,15 @@ Panel {
 
                 MouseArea {
                   anchors.fill: parent
+                  // Over half the gap on each side, so that crossing from cell to
+                  // cell never leaves the grid and flashes today's numbers.
+                  anchors.margins: -dayGrid.spacing / 2
                   hoverEnabled: true
                   onEntered: root.hoveredDay = modelData
+                  onPositionChanged: function(mouse) {
+                    var p = mapToItem(dayGrid, mouse.x, mouse.y)
+                    hoverSettle.moved(p.x, p.y)
+                  }
                   // Only its own exit: when crossing between cells the signals
                   // interleave, and clearing blindly would wipe the day that just
                   // came under the cursor.
