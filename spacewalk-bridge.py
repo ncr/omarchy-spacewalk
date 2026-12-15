@@ -135,6 +135,11 @@ SPINUP_SECONDS = 12.0
 # start, until the pause goes out brings the set speed back. With the app
 # setting on again the treadmill simply stops at 15 s, before any of this.
 EASE_AFTER_SILENCE = 30.0
+# Eased down by nobody walking, the belt then crawls at EASE_FLOOR this long
+# before it pauses (asked for 2026-12-15): a step meanwhile still brings the
+# set speed back, so a longer break at the desk ends without a start and its
+# countdown. A pause or stop of your own does not wait at the floor.
+EASE_HOLD = 120.0
 
 # bridge.log gets about one line a second while the treadmill is connected and
 # nothing else trims it (70 MB by 2026-09-18). Past this size it becomes
@@ -2096,6 +2101,15 @@ class Bridge:
                                         timeout=REPLY_TIMEOUT, quiet=True, retries=1)
             if not self.ramp_is_on() or not self.running_belt:
                 return
+            if mode == "auto" and EASE_HOLD > 0:
+                self.phase("easing", f"nobody walking, {EASE_FLOOR:.1f} km/h until the pause")
+                held_until = time.monotonic() + EASE_HOLD
+                while (left := held_until - time.monotonic()) > 0:
+                    await asyncio.sleep(min(1.0, left))
+                    if not self.ramp_is_on():
+                        return
+                    if not (self.client and self.client.is_connected and self.running_belt):
+                        return
             if await self.send_command(OP_STOP, bytes([0x01 if mode == "stop" else 0x02])):
                 self.day.save()
                 self.phase("stopped", {"stop": "stopped", "pause": "paused"}.get(

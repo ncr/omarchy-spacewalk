@@ -998,7 +998,7 @@ class EaseTests(ControlTestCase):
     does brings the set speed straight back."""
 
     def fast_ramp(self):
-        for name, value in [("EASE_SECONDS", 0.2)]:
+        for name, value in [("EASE_SECONDS", 0.2), ("EASE_HOLD", 0.0)]:
             self.addCleanup(setattr, bridge, name, getattr(bridge, name))
             setattr(bridge, name, value)
 
@@ -1069,6 +1069,46 @@ class EaseTests(ControlTestCase):
         self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
         self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
         self.assertEqual(self.phases()[-1], "stopped")
+
+    async def test_nobody_walking_waits_at_the_floor_before_the_pause(self):
+        self.fast_ramp()
+        bridge.EASE_HOLD = 0.6
+        self.reading(2.5)
+        self.bridge.watch_walker({"steps": 1})
+        self.bridge.session_last_move = time.monotonic() - bridge.EASE_AFTER_SILENCE - 1
+        self.bridge.watch_walker({})
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
+        self.assertEqual(self.bridge.easing, "auto")
+        await asyncio.sleep(0.8)
+        self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
+
+    async def test_a_step_at_the_floor_brings_the_set_speed_back(self):
+        self.fast_ramp()
+        bridge.EASE_HOLD = 5.0
+        self.reading(2.5)
+        self.bridge.watch_walker({"steps": 1})
+        self.bridge.session_last_move = time.monotonic() - bridge.EASE_AFTER_SILENCE - 1
+        self.bridge.watch_walker({})
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.speeds_sent()[-1], bridge.EASE_FLOOR)
+
+        self.reading(1.0)
+        self.bridge.watch_walker({"steps": 1})
+        await self.settle()
+        self.assertIsNone(self.bridge.easing)
+        self.assertEqual(self.speeds_sent()[-1], 2.5)
+        self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
+
+    async def test_a_pause_of_your_own_does_not_wait_at_the_floor(self):
+        self.fast_ramp()
+        bridge.EASE_HOLD = 5.0
+        self.reading(2.5)
+        self.bridge.has_control = True
+        self.bridge.begin_ease("pause")
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.client.writes[-1], bytes([bridge.OP_STOP, 0x02]))
 
     async def test_a_short_break_keeps_the_set_speed(self):
         self.reading(2.5)
