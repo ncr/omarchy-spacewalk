@@ -1227,6 +1227,48 @@ class EaseTests(ControlTestCase):
         self.assertEqual(self.speeds_sent()[-1], 2.5)
         self.assertNotIn(bridge.OP_STOP, self.client.opcodes())
 
+    async def test_a_dropped_pause_at_the_floor_goes_out_again(self):
+        # 2026-12-18 14:40:51: the pause after the ramp got no reply and the
+        # belt crawled on at the floor.
+        self.fast_ramp()
+        self.addCleanup(setattr, bridge, "HALT_TIMEOUT", bridge.HALT_TIMEOUT)
+        bridge.HALT_TIMEOUT = 0.05
+        answer = self.client.write_gatt_char
+        dropped = []
+
+        async def drops_first_halt(uuid, data, response=True):
+            if data[0] == bridge.OP_STOP and not dropped:
+                dropped.append(bytes(data))
+                self.client.writes.append(bytes(data))
+                return
+            await answer(uuid, data, response)
+        self.client.write_gatt_char = drops_first_halt
+        self.reading(2.5)
+        self.bridge.has_control = True
+        self.bridge.begin_ease("pause")
+        await asyncio.sleep(0.6)
+        self.assertEqual(self.client.opcodes().count(bridge.OP_STOP), 2)
+        self.assertEqual(self.phases()[-1], "stopped")
+
+    async def test_a_pause_never_taken_says_so(self):
+        self.fast_ramp()
+        self.addCleanup(setattr, bridge, "HALT_TIMEOUT", bridge.HALT_TIMEOUT)
+        bridge.HALT_TIMEOUT = 0.02
+        answer = self.client.write_gatt_char
+
+        async def ignores_halts(uuid, data, response=True):
+            if data[0] == bridge.OP_STOP:
+                self.client.writes.append(bytes(data))
+                return
+            await answer(uuid, data, response)
+        self.client.write_gatt_char = ignores_halts
+        self.reading(2.5)
+        self.bridge.has_control = True
+        self.bridge.begin_ease("pause")
+        await asyncio.sleep(0.6)
+        self.assertEqual(self.client.opcodes().count(bridge.OP_STOP), bridge.HALT_RETRIES + 1)
+        self.assertEqual(self.phases()[-1], "error")
+
     async def test_ramp_steps_without_reply_stay_out_of_the_panel(self):
         self.fast_ramp()
 

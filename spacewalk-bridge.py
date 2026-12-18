@@ -122,6 +122,13 @@ EASE_SECONDS = 4.0
 # answered in 299 ms, and the dropped ones never did. Waiting longer only
 # delays the resend.
 REPLY_TIMEOUT = 0.5
+# A pause or stop the treadmill drops leaves the belt running: on 2026-12-18
+# 14:40:51 the pause at the end of a ramp got no reply in 10 s and the belt
+# crawled on at 1.0 km/h until it was switched off. Repeating one is
+# harmless, so it waits HALT_TIMEOUT for a reply and goes out again, up to
+# HALT_RETRIES more times.
+HALT_TIMEOUT = 1.5
+HALT_RETRIES = 4
 # Longest a started belt may take to move before the start counts as failed
 # (it moved after 3-4 s in all 20 starts logged 2026-12-07..09).
 SPINUP_SECONDS = 12.0
@@ -1843,6 +1850,11 @@ class Bridge:
                     return ok
             return False
 
+    async def send_halt(self, stop: bool) -> bool:
+        """Stop (or pause) the belt, again if the treadmill drops it."""
+        return await self.send_command(OP_STOP, bytes([0x01 if stop else 0x02]),
+                                       timeout=HALT_TIMEOUT, retries=HALT_RETRIES)
+
     async def send_command_now(self, opcode: int, payload: bytes, timeout: float, error) -> bool:
         if not self.client or not self.client.is_connected:
             error("the treadmill is not connected")
@@ -2110,10 +2122,13 @@ class Bridge:
                         return
                     if not (self.client and self.client.is_connected and self.running_belt):
                         return
-            if await self.send_command(OP_STOP, bytes([0x01 if mode == "stop" else 0x02])):
+            if await self.send_halt(mode == "stop"):
                 self.day.save()
                 self.phase("stopped", {"stop": "stopped", "pause": "paused"}.get(
                     mode, "paused — nobody walking"))
+            elif self.ramp_is_on():
+                self.phase("error", "the treadmill did not take the "
+                           + ("stop" if mode == "stop" else "pause"))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # a task's exception would go unreported
@@ -2188,13 +2203,13 @@ class Bridge:
                 return
 
         if cmd == "stop":
-            if await self.send_command(OP_STOP, bytes([0x01])):
+            if await self.send_halt(stop=True):
                 if self.running_belt:
                     self.begin_slowdown()
                 self.day.save()
                 self.phase("stopped", "stopped")
         elif cmd == "pause":
-            if await self.send_command(OP_STOP, bytes([0x02])):
+            if await self.send_halt(stop=False):
                 if self.running_belt:
                     self.begin_slowdown()
                 self.day.save()
